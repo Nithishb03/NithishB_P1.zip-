@@ -18,7 +18,6 @@ class _ReplanRequired(Exception):
         self.failed = failed
 
 async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, qty: int):
-    # Fast path: one randomly selected shard contains the complete requested quantity.
     await cur.execute("""
         SELECT shard_id, available FROM inventory_shards
         WHERE sku_id=%s AND node_id=%s AND available >= %s
@@ -37,7 +36,6 @@ async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, q
         """, (reservation_id, sku, node, shard, qty))
         return [{"sku_id":sku,"node_id":node,"shard_id":shard,"qty":qty}]
 
-    # Tail path: lock all positive shards in deterministic order and consolidate.
     await cur.execute("""
         SELECT shard_id, available FROM inventory_shards
         WHERE sku_id=%s AND node_id=%s AND available>0
@@ -63,8 +61,10 @@ async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, q
     return None
 
 async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: float | None,
-                        customer_lon: float | None, ttl_seconds: int, idempotency_key: str):
-    """All lines commit together; stale plans re-run against alternate nodes up to 3 times."""
+                        customer_lon: float | None, ttl_seconds: int, idempotency_key: str,
+                        reservation_status: str = "ACTIVE",
+                        complete_idempotency: bool = True):
+    """Reserve all lines; nested transactions become savepoints when called by checkout."""
     ordered = sorted(items, key=lambda x: x.sku_id)
     excluded: dict[str, set[str]] = defaultdict(set)
     for attempt in range(3):
@@ -74,9 +74,9 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                 async with conn.cursor() as cur:
                     await cur.execute("""
                         INSERT INTO reservations(id,idempotency_key,status,expires_at,customer_lat,customer_lon)
-                        VALUES (%s,%s,'ACTIVE',NOW()+(%s*INTERVAL '1 second'),%s,%s)
+                        VALUES (%s,%s,%s,NOW()+(%s*INTERVAL '1 second'),%s,%s)
                         RETURNING expires_at
-                    """, (reservation_id,idempotency_key,ttl_seconds,customer_lat,customer_lon))
+                    """, (reservation_id,idempotency_key,reservation_status,ttl_seconds,customer_lat,customer_lon))
                     expires_at = (await cur.fetchone())[0]
                     plans = await plan_allocation(conn, ordered, customer_lat, customer_lon, excluded)
                     allocations, failed = [], defaultdict(set)
@@ -98,13 +98,11 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                             raise _ReplanRequired(failed)
                     allocations.sort(key=lambda x:(x["sku_id"],x["node_id"],x["shard_id"]))
                     response_payload = jsonable_encoder({
-                        "reservation_id": reservation_id,
-                        "status": "ACTIVE",
-                        "expires_at": expires_at,
-                        "items": allocations,
+                        "reservation_id": reservation_id, "status": reservation_status,
+                        "expires_at": expires_at, "items": allocations,
                     })
-                    # Reservation, shard decrements, and replay body commit atomically.
-                    await complete_in_cur(cur, idempotency_key, 201, response_payload)
+                    if complete_idempotency:
+                        await complete_in_cur(cur, idempotency_key, 201, response_payload)
                     return response_payload
         except _ReplanRequired as retry:
             for sku, nodes in retry.failed.items():

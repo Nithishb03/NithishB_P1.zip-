@@ -45,11 +45,27 @@ class ReservationResponse(BaseModel):
     items: list[ReservationItemResponse]
 
 class CheckoutRequest(StrictModel):
-    reservation_id: UUID
-    amount_cents: int = Field(gt=0)
+    reservation_id: UUID | None = None
+    items: list[ReservationItemRequest] | None = Field(default=None, min_length=1)
+    customer_lat: float | None = Field(default=None, ge=-90, le=90)
+    customer_lon: float | None = Field(default=None, ge=-180, le=180)
+    amount_cents: int = Field(default=1000, gt=0)
+
+    @model_validator(mode="after")
+    def validate_mode(self):
+        if (self.reservation_id is None) == (self.items is None):
+            raise ValueError("Provide exactly one of reservation_id or items")
+        if (self.customer_lat is None) != (self.customer_lon is None):
+            raise ValueError("customer_lat and customer_lon must be supplied together")
+        if self.reservation_id is not None and (self.customer_lat is not None or self.customer_lon is not None):
+            raise ValueError("Customer coordinates are accepted only in direct checkout mode")
+        if self.items is not None and len({x.sku_id for x in self.items}) != len(self.items):
+            raise ValueError("Each SKU may appear only once per checkout")
+        return self
 
 class CheckoutResponse(BaseModel):
     order_id: UUID
+    reservation_id: UUID
     status: str
     payment_ref: str | None = None
 

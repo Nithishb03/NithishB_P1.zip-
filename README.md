@@ -64,6 +64,40 @@ Both API replicas run the expiry sweeper. It claims due `ACTIVE` reservations wi
 
 The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTERVAL_SECONDS`.
 
+## Checkout saga and payment reconciliation
+
+Checkout accepts exactly one of two request modes and requires an `Idempotency-Key`:
+
+- Existing reservation: `{"reservation_id":"<uuid>","amount_cents":5000}`
+- Direct checkout: `{"items":[{"sku_id":"SKU-001","qty":1}],"customer_lat":37.7749,"customer_lon":-122.4194,"amount_cents":1000}`
+
+`amount_cents` defaults to 1000. Direct checkout reserves and locks inventory in the same transaction that creates the pending order. Existing reservations are locked and validated before an order is created.
+
+```bash
+curl -i -X POST http://localhost:8000/checkout \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: checkout-001' \
+  -H 'X-Mock-Outcome: succeed' \
+  -d '{"reservation_id":"<reservation-uuid>","amount_cents":5000}'
+
+curl -i http://localhost:8000/orders/<order-uuid>
+```
+
+Checkout status codes:
+
+- `201 Created`: payment succeeded and inventory was committed to sold stock.
+- `202 Accepted`: payment outcome is unknown; inventory remains locked while both API replicas' reconciler workers query the provider.
+- `402 Payment Required`: payment declined; compensation releases the locked reservation back to available stock.
+- `409 Conflict`: out of stock, expired/inactive reservation, idempotency mismatch, or a still-running duplicate request.
+- `404 Not Found`: referenced reservation or order does not exist.
+- `400 Bad Request`: missing idempotency key; malformed mode combinations are rejected with `422`.
+
+`GET /orders/{order_id}` returns order and reservation IDs, current saga status, payment reference, committed allocations (SKU, node, quantity, and Haversine distance), and timestamps.
+
+The checkout saga commits its initial order/reservation transition before contacting payment-mock. No PostgreSQL transaction or row lock is held during payment HTTP I/O. Unknown outcomes are reconciled using short claim-and-bump transactions with `FOR UPDATE SKIP LOCKED`; the provider call happens after the claim transaction commits. Both replicas run this reconciler and the expiry sweeper.
+
+The deterministic payment test outcomes are forwarded only when `ENABLE_TEST_HOOKS=true`: `succeed`, `decline`, `timeout_charged`, and `timeout_uncharged`.
+
 ## GitHub Actions cloud verification
 
 `.github/workflows/verify.yml` runs on pushes to `main` and supports manual `workflow_dispatch`. It builds and starts the full Compose stack, waits up to 45 seconds for health, reruns the schema migration to verify idempotency, checks that Nginx reaches both API replicas, reseeds the 1,200-unit fixture, and runs integration tests against the live Nginx service. Container logs are emitted on failure and Compose is always torn down with its volume.
@@ -76,7 +110,7 @@ CI also runs `python -m compileall -q app harness tests` before building the run
 
 ## Phase boundary
 
-Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Checkout orchestration and the optimized Branch-and-Bound allocator remain future work. The idempotency engine is reusable by future write endpoints; Phase 5 will integrate it with checkout.
+Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Phase 4 adds cross-replica idempotency. Phase 5 adds the checkout saga, payment-decline compensation, and PAYMENT_UNKNOWN reconciliation. The optimized Branch-and-Bound allocator remains Phase 6 work; saga crash-recovery workers and kill-9 chaos tests remain Phase 7 work.
 
 ## Stop
 

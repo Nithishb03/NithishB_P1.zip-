@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     replica_id: str = "local"
     reservation_ttl_seconds: int = 300
     payment_timeout_seconds: float = 1.5
+    saga_lease_seconds: int = 15
+    reconcile_interval_seconds: float = 1.0
     db_pool_min: int = 5
     db_pool_max: int = 40
     solver_time_limit_ms: int = 20

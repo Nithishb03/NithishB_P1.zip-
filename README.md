@@ -93,7 +93,16 @@ Verified in the Phase 7 cloud run:
 - **Allocation benchmark:** 250 orders; naive greedy split-shipment rate 100.00% and 4.552 average shipments/order; Branch-and-Bound split-shipment rate 0.00% and 1.000 average shipments/order.
 - **Crash/chaos:** 5,000 checkout requests; 500/500 exact idempotency replays; two transient connection drops in the deliberate replica-kill window; zero unexpected errors; 592 orders before and after replay; 1,200 sold, 0 reserved, 1,995 available; all six invariants passed.
 
-**Phase 8 hot-SKU result:** populated by the final green GitHub Actions run. The CI log records the exact 1-shard and 8-shard throughput and latency measurements; no unmeasured gain is claimed here.
+**Phase 8 — final green run #14 (GitHub Actions Run `47380568469`):**
+
+- **Hot-SKU test:** 400/400 HTTP 201 reservations for each configuration; both audits reported 0 conservation violations, reserved=400, sold=0.
+  - 1 shard: 109.18 req/s; p50 186.76 ms; p95 903.00 ms; p99 1,419.99 ms; elapsed 3.664 s.
+  - 8 shards: 112.10 req/s; p50 208.44 ms; p95 725.65 ms; p99 1,073.46 ms; elapsed 3.568 s.
+  - 8-shard throughput: **1.027x / +2.7%**. Tail latency improved (p95 by 177.35 ms and p99 by 346.53 ms), while p50 was 21.68 ms higher. This is a measured single-run result on one PostgreSQL host, not a claim of 8x throughput; database/API overhead dominates this 400-request workload.
+- **Final 5,000-checkout chaos run:** 4,891 application responses plus 109 expected transient kill-window disconnects; 0 unexpected errors. Responses: 508 HTTP 201, 28 HTTP 202, 51 HTTP 402, and 4,304 HTTP 409. The harness killed api-1 after 1,500 completions; api-2 stayed alive. Load elapsed 64.96 s.
+- **Replay/recovery:** 500/500 exact replays; order count stayed 587 before/after replay; recovery settled in 0.01 s. Final inventory: 1,200 sold, 0 reserved, 1,995 available (3,195 initial physical units); all 6 invariants passed.
+- **Live SIGKILL demonstration:** api-1 was killed after payment success; api-2 recovered the order to CONFIRMED, reservation COMMITTED, and idempotency COMPLETED (201).
+- **Fresh-unzip package:** 42 files, 60,610 bytes; one top-level folder; no `.git/`, `.github/`, caches, venv, bytecode, or nested zip files. Clean extraction rebuilt the stack, seeded it, passed 7 targeted tests, and passed all applicable inventory/ledger invariants. The verified artifact was uploaded successfully.
 
 ## Known limits
 

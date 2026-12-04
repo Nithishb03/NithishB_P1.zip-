@@ -1,92 +1,85 @@
 # Omnichannel Inventory Reservation and Allocation
 
-A distributed inventory reservation and order-allocation service built around FastAPI and PostgreSQL. PostgreSQL is the single source of truth for stock counters, reservations, idempotency records, and checkout saga state.
+A distributed inventory reservation and order-allocation service built around FastAPI and PostgreSQL. PostgreSQL is the source of truth for stock counters, reservations, idempotency records, and checkout saga state.
 
-## Architecture
+## Architecture and boot
 
-See [DESIGN.md](DESIGN.md) for the system diagram, invariants, data model, failure handling, and deliberate scope cuts.
-
-The Phase 2 local stack contains five containers:
-
-- PostgreSQL 17 — durable database and schema initialization.
-- payment-mock — deterministic, idempotent mock payment provider.
-- api-1 and api-2 — identical FastAPI replicas with replica identity headers.
-- Nginx — host entry point on port 8000 with upstream failover.
-
-## Prerequisites
-
-- Docker Engine with the Compose plugin.
-- Git.
-
-## Boot the stack
-
-From the repository root:
+See [DESIGN.md](DESIGN.md) for the architecture, invariants, data model, failure handling, and scope cuts. The Compose stack contains PostgreSQL 17, payment-mock, two FastAPI replicas, and Nginx.
 
 ```bash
 docker compose up --build -d
 docker compose ps
-```
-
-Nginx is available at `http://localhost:8000`. PostgreSQL initializes the schema from `migrations/001_init.sql` when its data volume is first created.
-
-## Verify both API replicas
-
-Run the health check more than once. The `X-Replica-Id` response header identifies the replica selected by Nginx:
-
-```bash
-curl -i http://localhost:8000/health
 curl -i http://localhost:8000/health
 ```
 
-A healthy response body includes `status: "ok"`, `database: "ok"`, and the selected `replica_id`.
+Nginx listens on port 8000. The `X-Replica-Id` response header identifies the selected API replica.
 
-To inspect container health:
-
-```bash
-docker compose ps
-docker compose logs --tail=100 api-1 api-2 nginx postgres payment-mock
-```
-
-## Seed deterministic inventory data
-
-The generator creates five warehouses, 200 stores, 50 SKUs, and sharded inventory. The fixture contains exactly 1,200 sellable units while preserving non-zero safety stock.
+## Seed deterministic inventory
 
 ```bash
 docker compose exec api-1 python -m harness.seed_data --reset --warehouse-shards 8 --store-shards 1 --seed 42
 ```
 
-The seeder verifies for every SKU/node pair:
+The fixture creates 5 warehouses, 200 stores, 50 SKUs, and exactly 1,200 sellable units. The seeder verifies the aggregate shard invariant.
 
-```sql
-SUM(inventory_shards.initial_sellable)
-  = GREATEST(0, inventory_nodes.initial_qty - inventory_nodes.safety_stock)
+## Reservation and inventory endpoints
+
+All routes are served through `http://localhost:8000`.
+
+### Create reservation
+
+`POST /reservations` requires an `Idempotency-Key` header. Phase 3 persists the key on the reservation; full in-flight replay/wait semantics arrive in Phase 4.
+
+```bash
+curl -i -X POST http://localhost:8000/reservations \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: cart-001' \
+  -d '{
+    "items": [{"sku_id": "SKU-001", "qty": 1}],
+    "customer_lat": 37.7749,
+    "customer_lon": -122.4194,
+    "ttl_seconds": 120
+  }'
 ```
 
-It fails the run if any pair violates the aggregate invariant.
+Request fields:
+- `items`: one or more SKU lines with positive `qty`; optional `preferred_node_id` pins a line to that node.
+- `customer_lat` and `customer_lon`: optional coordinate pair used for Haversine distance ranking.
+- `ttl_seconds`: optional lifetime from 1 to 300 seconds; defaults to 300.
 
-## Mock payment endpoints
+Returns `201` with reservation ID, `ACTIVE` status, expiry timestamp, and shard-level allocation rows. Insufficient sellable stock returns `409` with `OUT_OF_STOCK`; a missing idempotency key returns `400`.
 
-The internal payment service is reachable by the API replicas at `http://payment-mock:8001`:
+### Read reservation
+- `GET /reservations/{reservation_id}` returns reservation metadata and reserved shard lines, or `404` if missing.
 
-- `GET /health`
-- `POST /charges`
-- `GET /charges/{charge_key}`
-- `POST /admin/reset`
+### Read inventory
+- `GET /inventory/{sku_id}` summarizes stock across all nodes.
+- `GET /inventory/{sku_id}/{node_id}` returns one node's stock breakdown.
 
-For deterministic integration checks, pass `X-Mock-Outcome: succeed`, `decline`, `timeout_charged`, or `timeout_uncharged`. The timeout cases intentionally wait 3.5 seconds before returning HTTP 504; the API payment client timeout is configured as 1.5 seconds.
+The summary includes `initial_qty`, `safety_stock`, `sellable_available`, `available_total`, `reserved`, and `sold`. Safety stock is excluded from reservable stock.
 
-## Current phase boundary
+## Background auto-expiry
 
-Phase 2 supplies infrastructure, service configuration, database connectivity, request/response contracts, payment mock, and deterministic seed data. Reservation, checkout orchestration, inventory mutation, allocation optimization, and background workers are intentionally deferred to later phases.
+Both API replicas run the expiry sweeper. It claims due `ACTIVE` reservations with `FOR UPDATE SKIP LOCKED`, restores the associated shard counters in canonical order, and marks reservations `EXPIRED`. It never expires `CHECKOUT_LOCKED`, `COMMITTED`, or already terminal reservations.
 
-## Stop the stack
+The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTERVAL_SECONDS`.
+
+## GitHub Actions cloud verification
+
+`.github/workflows/verify.yml` runs on pushes to `main` and supports manual `workflow_dispatch`. It builds and starts the full Compose stack, waits up to 45 seconds for health, reruns the schema migration to verify idempotency, checks that Nginx reaches both API replicas, reseeds the 1,200-unit fixture, and runs integration tests against the live Nginx service. Container logs are emitted on failure and Compose is always torn down with its volume.
+
+## Mock payment
+
+The internal payment service exposes `GET /health`, `POST /charges`, `GET /charges/{charge_key}`, and `POST /admin/reset`. Deterministic outcomes use `X-Mock-Outcome`: `succeed`, `decline`, `timeout_charged`, or `timeout_uncharged`.
+
+## Phase boundary
+
+Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Checkout orchestration, full idempotency replay, and the optimized Branch-and-Bound allocator remain future work.
+
+## Stop
 
 ```bash
 docker compose down
-```
-
-To remove the local database volume as well (destructive):
-
-```bash
+# Destructive: also removes the database volume
 docker compose down -v
 ```

@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     expires_at TIMESTAMPTZ NOT NULL,
     customer_lat DOUBLE PRECISION,
     customer_lon DOUBLE PRECISION,
+    allocation_explanation JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_reservation_customer_coordinates_pair
@@ -141,3 +142,6 @@ CREATE INDEX IF NOT EXISTS idx_reservation_items_reservation
 
 CREATE INDEX IF NOT EXISTS idx_order_allocations_order
     ON order_allocations (order_id);
+
+-- Idempotent upgrade for databases initialized before Phase 6.
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS allocation_explanation JSONB;

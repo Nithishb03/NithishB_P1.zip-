@@ -92,13 +92,13 @@ Checkout status codes:
 - `404 Not Found`: referenced reservation or order does not exist.
 - `400 Bad Request`: missing idempotency key; malformed mode combinations are rejected with `422`.
 
-`GET /orders/{order_id}` returns order and reservation IDs, current saga status, payment reference, committed allocations (SKU, node, quantity, and Haversine distance), and timestamps.
+`GET /orders/{order_id}` returns order and reservation IDs, current saga status, payment reference, committed allocations (SKU, node, quantity, and Haversine distance), and timestamps. `GET /orders/{order_id}/allocation-explanation` returns the Level 3 solver explanation, selected nodes, skipped closer nodes, baseline comparison, and bounded-search statistics.
 
 The checkout saga commits its initial order/reservation transition before contacting payment-mock. No PostgreSQL transaction or row lock is held during payment HTTP I/O. Unknown outcomes are reconciled using short claim-and-bump transactions with `FOR UPDATE SKIP LOCKED`; the provider call happens after the claim transaction commits. Both replicas run this reconciler and the expiry sweeper.
 
 The deterministic payment test outcomes are forwarded only when `ENABLE_TEST_HOOKS=true`: `succeed`, `decline`, `timeout_charged`, and `timeout_uncharged`.
 
-## GitHub Actions cloud verification
+## Allocation solver benchmark\n\nThe allocator uses a bounded Branch-and-Bound set-cover search. Its lexicographic objective minimizes unique shipment nodes first, then total node distance. The solver explanation is persisted with each reservation and copied onto the order at checkout. Run the deterministic omnichannel split-shipment benchmark with:\n\n```bash\npython -m harness.eval_allocation --orders 250 --seed 42\n```\n\nCI runs the same benchmark after the integration suite.\n\n## GitHub Actions cloud verification
 
 `.github/workflows/verify.yml` runs on pushes to `main` and supports manual `workflow_dispatch`. It builds and starts the full Compose stack, waits up to 45 seconds for health, reruns the schema migration to verify idempotency, checks that Nginx reaches both API replicas, reseeds the 1,200-unit fixture, and runs integration tests against the live Nginx service. Container logs are emitted on failure and Compose is always torn down with its volume.
 

@@ -103,3 +103,27 @@ async def get_order(order_id: UUID,request: Request):
     if body is None:
         return JSONResponse(status_code=404,content={"error":"ORDER_NOT_FOUND","order_id":str(order_id)})
     return JSONResponse(status_code=200,content=body)
+
+
+@router.get("/orders/{order_id}/allocation-explanation")
+async def get_allocation_explanation(order_id: UUID, request: Request):
+    async with request.app.state.db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("""
+                SELECT o.id,o.reservation_id,o.status,o.allocation_explanation
+                FROM orders o WHERE o.id=%s
+            """,(order_id,))
+            order=await cur.fetchone()
+            if order is None:
+                return JSONResponse(status_code=404,content={"error":"ORDER_NOT_FOUND","order_id":str(order_id)})
+            await cur.execute("""
+                SELECT sku_id,node_id,qty,distance_km FROM order_allocations
+                WHERE order_id=%s ORDER BY sku_id,node_id
+            """,(order_id,))
+            allocations=[{"sku_id":r[0],"node_id":r[1],"qty":int(r[2]),"distance_km":float(r[3])}
+                         for r in await cur.fetchall()]
+    return JSONResponse(status_code=200,content={
+        "order_id":str(order[0]),"reservation_id":str(order[1]),
+        "order_status":order[2],"allocations":allocations,
+        "allocation_explanation":order[3] or {},
+    })

@@ -59,6 +59,9 @@ jobs:
       - name: Run tests through live Nginx
         run: docker compose exec -T -e BASE_URL=http://nginx api-1 pytest -v tests/
 
+      - name: Evaluate split-shipment optimizer
+        run: docker compose exec -T api-1 python -m harness.eval_allocation --orders 250 --seed 42
+
       - name: Container diagnostics on failure
         if: failure()
         run: docker compose logs --no-color

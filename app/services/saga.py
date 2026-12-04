@@ -138,12 +138,12 @@ async def finalize_order_allocation(pool, order_id: UUID):
                     body=await _get_order_body(cur,order_id)
                     return 409,body or {"error":"ORDER_NOT_READY","status":state}
                 await cur.execute("""
-                    SELECT status,customer_lat,customer_lon FROM reservations WHERE id=%s FOR UPDATE
+                    SELECT status,customer_lat,customer_lon,allocation_explanation FROM reservations WHERE id=%s FOR UPDATE
                 """,(rid,))
                 reservation=await cur.fetchone()
                 if reservation is None:
                     raise RuntimeError("Order reservation is missing")
-                reservation_state,customer_lat,customer_lon=reservation
+                reservation_state,customer_lat,customer_lon,reservation_explanation=reservation
                 if reservation_state not in ("CHECKOUT_LOCKED","COMMITTED"):
                     raise RuntimeError(f"Reservation cannot be finalized from {reservation_state}")
                 await cur.execute("""
@@ -181,12 +181,10 @@ async def finalize_order_allocation(pool, order_id: UUID):
                         VALUES (%s,%s,%s,%s,%s)
                     """,(order_id,sku,node,qty,distance))
                     allocations.append({"sku_id":sku,"node_id":node,"qty":qty,"distance_km":distance})
-                explanation={
-                    "objective":"baseline_distance_ranked_allocation",
-                    "solver":"phase_5_greedy_baseline",
-                    "chosen_allocations":allocations,
-                    "note":"Branch-and-Bound comparisons are intentionally deferred to Phase 6."
-                }
+                explanation=dict(reservation_explanation or {})
+                explanation["order_id"]=str(order_id)
+                explanation["reservation_id"]=str(rid)
+                explanation["committed_allocations"]=allocations
                 await cur.execute("""
                     UPDATE reservations SET status='COMMITTED',updated_at=NOW() WHERE id=%s
                 """,(rid,))

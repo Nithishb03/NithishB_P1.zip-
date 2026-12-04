@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID, uuid4
 from fastapi.encoders import jsonable_encoder
 from psycopg import AsyncConnection
+from psycopg.types.json import Jsonb
 from app.services.allocator import plan_allocation
 from app.services.idempotency import complete_in_cur
 
@@ -64,7 +65,7 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                         customer_lon: float | None, ttl_seconds: int, idempotency_key: str,
                         reservation_status: str = "ACTIVE",
                         complete_idempotency: bool = True):
-    """Reserve all lines; nested transactions become savepoints when called by checkout."""
+    """Reserve the solver's complete multi-SKU plan under shard row locks."""
     ordered = sorted(items, key=lambda x: x.sku_id)
     excluded: dict[str, set[str]] = defaultdict(set)
     for attempt in range(3):
@@ -78,29 +79,24 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                         RETURNING expires_at
                     """, (reservation_id,idempotency_key,reservation_status,ttl_seconds,customer_lat,customer_lon))
                     expires_at = (await cur.fetchone())[0]
-                    plans = await plan_allocation(conn, ordered, customer_lat, customer_lon, excluded)
-                    allocations, failed = [], defaultdict(set)
-                    for plan in plans:
-                        placed = False
-                        for candidate in plan["candidates"]:
-                            taken = await _take_from_node(cur,reservation_id,plan["sku_id"],
-                                                          candidate["node_id"],plan["qty"])
-                            if taken is not None:
-                                allocations.extend(taken)
-                                placed = True
-                                break
-                            failed[plan["sku_id"]].add(candidate["node_id"])
-                            if plan["preferred_node_id"]:
-                                raise OutOfStockError(plan["sku_id"],plan["qty"],plan["preferred_node_id"])
-                        if not placed:
-                            if plan["preferred_node_id"] or not plan["candidates"]:
-                                raise OutOfStockError(plan["sku_id"],plan["qty"],plan["preferred_node_id"])
-                            raise _ReplanRequired(failed)
+                    plan = await plan_allocation(conn, ordered, customer_lat, customer_lon, excluded)
+                    allocations = []
+                    for line in plan["lines"]:
+                        taken = await _take_from_node(cur,reservation_id,line.sku_id,
+                                                      line.node_id,line.qty)
+                        if taken is None:
+                            raise _ReplanRequired({line.sku_id:{line.node_id}})
+                        allocations.extend(taken)
                     allocations.sort(key=lambda x:(x["sku_id"],x["node_id"],x["shard_id"]))
+                    explanation = dict(plan["explanation"])
                     response_payload = jsonable_encoder({
                         "reservation_id": reservation_id, "status": reservation_status,
                         "expires_at": expires_at, "items": allocations,
                     })
+                    await cur.execute("""
+                        UPDATE reservations SET allocation_explanation=%s,updated_at=NOW()
+                        WHERE id=%s
+                    """,(Jsonb(explanation),reservation_id))
                     if complete_idempotency:
                         await complete_in_cur(cur, idempotency_key, 201, response_payload)
                     return response_payload
@@ -108,8 +104,8 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
             for sku, nodes in retry.failed.items():
                 excluded[sku].update(nodes)
             if attempt == 2:
-                first = ordered[0]
-                raise OutOfStockError(first.sku_id,first.qty) from retry
+                sku = next(iter(retry.failed))
+                raise OutOfStockError(sku, next(x.qty for x in ordered if x.sku_id==sku)) from retry
         except OutOfStockError:
             raise
     first = ordered[0]

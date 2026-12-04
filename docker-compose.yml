@@ -37,6 +37,7 @@ services:
       dockerfile: Dockerfile
     environment:
       REPLICA_ID: api-1
+      ENABLE_TEST_HOOKS: "true"
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/inventory
       PAYMENT_BASE_URL: http://payment-mock:8001
     depends_on:
@@ -58,6 +59,7 @@ services:
       dockerfile: Dockerfile
     environment:
       REPLICA_ID: api-2
+      ENABLE_TEST_HOOKS: "true"
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/inventory
       PAYMENT_BASE_URL: http://payment-mock:8001
     depends_on:

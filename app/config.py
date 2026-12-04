@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     solver_time_limit_ms: int = 20
     solver_node_limit: int = 2000
     expiry_sweep_interval_seconds: float = 1.0
+    enable_test_hooks: bool = False
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

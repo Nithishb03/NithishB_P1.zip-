@@ -28,7 +28,7 @@ All routes are served through `http://localhost:8000`.
 
 ### Create reservation
 
-`POST /reservations` requires an `Idempotency-Key` header. Phase 3 persists the key on the reservation; full in-flight replay/wait semantics arrive in Phase 4.
+`POST /reservations` requires a non-blank `Idempotency-Key` header. The PostgreSQL-backed idempotency engine fingerprints the endpoint and canonical JSON request body, then atomically claims the key across both API replicas. The original HTTP status and JSON response are stored and replayed for duplicate requests. Reusing a key with a different endpoint or payload returns `409 IDEMPOTENCY_KEY_REUSE_MISMATCH`. A duplicate arriving while the first request is running waits for completion and replays the result; if the bounded wait expires it receives `409 IDEMPOTENCY_IN_PROGRESS` with `Retry-After: 1`. Missing keys return `400 MISSING_IDEMPOTENCY_KEY`. Terminal business failures such as `409 OUT_OF_STOCK` are also cached and replayed. Expired in-progress leases can be taken over after a replica crash; the reservation table is checked first to avoid executing a domain mutation twice.
 
 ```bash
 curl -i -X POST http://localhost:8000/reservations \
@@ -72,11 +72,11 @@ The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTE
 
 The internal payment service exposes `GET /health`, `POST /charges`, `GET /charges/{charge_key}`, and `POST /admin/reset`. Deterministic outcomes use `X-Mock-Outcome`: `succeed`, `decline`, `timeout_charged`, or `timeout_uncharged`.
 
-CI also runs `python -m compileall -q app harness tests` before building the runtime stack.
+CI also runs `python -m compileall -q app harness tests` before building the runtime stack. The integration suite includes sequential replay, cross-replica in-flight replay, duplicate bursts, key/payload mismatch, terminal error replay, and expired-lease crash recovery.
 
 ## Phase boundary
 
-Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Checkout orchestration, full idempotency replay, and the optimized Branch-and-Bound allocator remain future work.
+Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Checkout orchestration and the optimized Branch-and-Bound allocator remain future work. The idempotency engine is reusable by future write endpoints; Phase 5 will integrate it with checkout.
 
 ## Stop
 

@@ -3,8 +3,10 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 from uuid import UUID, uuid4
+from fastapi.encoders import jsonable_encoder
 from psycopg import AsyncConnection
 from app.services.allocator import plan_allocation
+from app.services.idempotency import complete_in_cur
 
 class OutOfStockError(Exception):
     def __init__(self, sku_id: str, qty: int, preferred_node_id: str | None = None):
@@ -95,8 +97,15 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                                 raise OutOfStockError(plan["sku_id"],plan["qty"],plan["preferred_node_id"])
                             raise _ReplanRequired(failed)
                     allocations.sort(key=lambda x:(x["sku_id"],x["node_id"],x["shard_id"]))
-                    return {"reservation_id":reservation_id,"status":"ACTIVE",
-                            "expires_at":expires_at,"items":allocations}
+                    response_payload = jsonable_encoder({
+                        "reservation_id": reservation_id,
+                        "status": "ACTIVE",
+                        "expires_at": expires_at,
+                        "items": allocations,
+                    })
+                    # Reservation, shard decrements, and replay body commit atomically.
+                    await complete_in_cur(cur, idempotency_key, 201, response_payload)
+                    return response_payload
         except _ReplanRequired as retry:
             for sku, nodes in retry.failed.items():
                 excluded[sku].update(nodes)

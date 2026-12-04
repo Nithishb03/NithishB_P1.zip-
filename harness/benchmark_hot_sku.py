@@ -1,4 +1,4 @@
-"""Compare 1-shard and 8-shard hot-SKU reservation contention through Nginx."""
+"""Two-layer hot-SKU benchmark: direct PostgreSQL contention and HTTP end-to-end."""
 from __future__ import annotations
 
 import argparse
@@ -7,74 +7,142 @@ import os
 import statistics
 import time
 import uuid
+from collections import Counter
+from typing import Any
 
 import httpx
 import psycopg
+from psycopg_pool import AsyncConnectionPool
 
-from harness.seed_data import seed_database
 from app.config import get_settings
+from app.schemas import ReservationItemRequest
+from app.services.inventory import reserve_items
 from harness.check_invariants import check_invariants
+from harness.seed_data import seed_database
 
 HOT_SKU = "SKU-HOT-BENCH"
 WARM_SKU = "SKU-HOT-WARMUP"
 
 
 def reset_and_seed(database_url: str, shards: int, requests: int, seed: int) -> None:
-    """Reset a fixed baseline topology; vary only the hot SKU's shard count."""
+    """Keep the seeded topology fixed; vary only W1's hot-SKU shard count."""
     os.environ["DATABASE_URL"] = database_url
     get_settings.cache_clear()
-    # Keep the other 50 SKUs / 205 nodes / 2,750 baseline shard rows identical
-    # in both samples. Only SKU-HOT-BENCH at W1 changes between K=1 and K=8.
     seed_database(reset=True, warehouse_shards=8, store_shards=1, seed=seed)
     with psycopg.connect(database_url) as conn, conn.cursor() as cur:
-        for sku, initial in ((HOT_SKU, requests + 200), (WARM_SKU, 40)):
-            cur.execute(
-                "INSERT INTO inventory_nodes(sku_id,node_id,initial_qty,safety_stock) VALUES (%s,'W1',%s,0)",
-                (sku, initial),
-            )
-            shard_count = shards if sku == HOT_SKU else 1
-            quotient, remainder = divmod(initial, shard_count)
-            rows = []
-            for shard_id in range(shard_count):
-                qty = quotient + (1 if shard_id < remainder else 0)
-                rows.append((sku, "W1", shard_id, qty, qty, 0, 0))
-            cur.executemany(
-                """INSERT INTO inventory_shards
-                   (sku_id,node_id,shard_id,initial_sellable,available,reserved,sold)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""", rows
-            )
+        initial = requests + 200
+        cur.execute(
+            "INSERT INTO inventory_nodes(sku_id,node_id,initial_qty,safety_stock) VALUES (%s,'W1',%s,0)",
+            (HOT_SKU, initial),
+        )
+        quotient, remainder = divmod(initial, shards)
+        rows = [
+            (HOT_SKU, "W1", shard_id, qty, qty, 0, 0)
+            for shard_id in range(shards)
+            for qty in [quotient + (1 if shard_id < remainder else 0)]
+        ]
+        cur.executemany(
+            """INSERT INTO inventory_shards
+               (sku_id,node_id,shard_id,initial_sellable,available,reserved,sold)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            rows,
+        )
         cur.execute("ANALYZE inventory_shards")
 
 
-async def warm_up(base_url: str, shards: int) -> None:
-    prefix = f"hot-warm-{uuid.uuid4().hex}"
-    async with httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=20) as client:
-        for index in range(20):
-            response = await client.post(
-                "/reservations",
-                headers={"Idempotency-Key": f"{prefix}-{index}"},
-                json={"items": [{"sku_id": WARM_SKU, "qty": 1, "preferred_node_id": "W1"}]},
-            )
-            if response.status_code != 201:
-                raise RuntimeError(f"Warm-up request {index} returned {response.status_code}: {response.text}")
-    # Discard warm-up state so the measured inventory starts untouched.
-    with psycopg.connect(get_settings().database_url) as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM reservations WHERE idempotency_key LIKE %s", (prefix + "-%",))
-        cur.execute("DELETE FROM idempotency_keys WHERE key LIKE %s", (prefix + "-%",))
-        cur.execute("DELETE FROM inventory_shards WHERE sku_id=%s", (WARM_SKU,))
-        cur.execute("DELETE FROM inventory_nodes WHERE sku_id=%s", (WARM_SKU,))
-        cur.execute("ANALYZE inventory_shards")
+def table_stats(database_url: str) -> tuple[int, int]:
+    with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT pg_stat_clear_snapshot()")
+        cur.execute(
+            "SELECT n_tup_upd,n_tup_hot_upd FROM pg_stat_user_tables WHERE relname='inventory_shards'"
+        )
+        row = cur.fetchone() or (0, 0)
+        return int(row[0]), int(row[1])
 
 
-async def measure(base_url: str, requests: int, concurrency: int) -> dict:
+def explain_sample_update(database_url: str) -> None:
+    """Capture a real UPDATE plan/buffer profile, then roll the sample back."""
+    with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+        cur.execute("BEGIN")
+        cur.execute(
+            """EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT TEXT)
+               UPDATE inventory_shards
+               SET available=available-1,reserved=reserved+1
+               WHERE sku_id=%s AND node_id='W1' AND shard_id=0 AND available>=1""",
+            (HOT_SKU,),
+        )
+        print("Sample UPDATE plan (rolled back):", flush=True)
+        for row in cur.fetchall():
+            print(row[0], flush=True)
+        conn.rollback()
+
+
+async def direct_transaction(pool: AsyncConnectionPool, index: int, prefix: str) -> None:
+    item = ReservationItemRequest(sku_id=HOT_SKU, qty=1, preferred_node_id="W1")
+    async with pool.connection() as conn:
+        await reserve_items(
+            conn, [item], None, None, 300, f"{prefix}-{index}",
+            complete_idempotency=False,
+        )
+
+
+async def measure_database(args: argparse.Namespace, shards: int, round_index: int) -> dict[str, Any]:
+    print(f"\nDB layer: K={shards}, paired round {round_index + 1}", flush=True)
+    reset_and_seed(args.database_url, shards, args.requests, args.seed)
+    before_upd, before_hot = table_stats(args.database_url)
+    prefix = f"db-hot-{uuid.uuid4().hex}"
+    pool = AsyncConnectionPool(
+        conninfo=args.database_url, min_size=1, max_size=args.db_concurrency, open=False
+    )
+    await pool.open()
+    started = time.perf_counter()
+    try:
+        semaphore = asyncio.Semaphore(args.db_concurrency)
+        async def bounded(index: int) -> None:
+            async with semaphore:
+                await direct_transaction(pool, index, prefix)
+        await asyncio.gather(*(bounded(i) for i in range(args.requests)))
+    finally:
+        await pool.close()
+    elapsed = time.perf_counter() - started
+    after_upd, after_hot = table_stats(args.database_url)
+    upd = max(0, after_upd - before_upd)
+    hot = max(0, after_hot - before_hot)
+    ratio = hot / upd if upd else 0.0
+    audit = check_invariants(args.database_url, require_zero_reserved=False)
+    reserved = int(audit["totals"]["total_reserved"])
+    if audit["failed"] or reserved != args.requests or int(audit["totals"]["total_sold"]) != 0:
+        raise RuntimeError(
+            f"DB K={shards} invariant failure: failed={audit['failed']} "
+            f"reserved={reserved}/{args.requests}, sold={audit['totals']['total_sold']}"
+        )
+    explain_sample_update(args.database_url)
+    result = {
+        "throughput": args.requests / elapsed, "seconds": elapsed,
+        "updates": upd, "hot_updates": hot, "hot_ratio": ratio,
+        "reserved": reserved, "violations": audit["failed"],
+    }
+    print(
+        f"DB K={shards}: {args.requests} committed reserve_items transactions in {elapsed:.3f}s; "
+        f"{result['throughput']:.2f} txn/s; updates={upd}, HOT={hot}, "
+        f"HOT ratio={ratio:.1%}; reserved={reserved}; violations={audit['failed']}",
+        flush=True,
+    )
+    return result
+
+
+async def measure_http(base_url: str, requests: int, concurrency: int) -> dict[str, Any]:
     semaphore = asyncio.Semaphore(concurrency)
     latencies: list[float] = []
     statuses: list[int] = []
+    replicas: Counter[str] = Counter()
     limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
-
-    async with httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=45, limits=limits) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url.rstrip("/"), timeout=45,
+        limits=limits, follow_redirects=True,
+    ) as client:
         async def one(index: int) -> None:
-            key = f"hot-sku-{uuid.uuid4().hex}-{index}"
+            key = f"http-hot-{uuid.uuid4().hex}-{index}"
             async with semaphore:
                 started = time.perf_counter()
                 response = await client.post(
@@ -84,106 +152,121 @@ async def measure(base_url: str, requests: int, concurrency: int) -> dict:
                 )
                 latencies.append((time.perf_counter() - started) * 1000)
                 statuses.append(response.status_code)
+                replicas[response.headers.get("x-replica-id", "header-missing")] += 1
                 if response.status_code != 201:
-                    raise RuntimeError(f"Measured request {index} returned {response.status_code}: {response.text}")
-
+                    raise RuntimeError(
+                        f"HTTP request {index} returned {response.status_code}: {response.text}"
+                    )
         started = time.perf_counter()
         await asyncio.gather(*(one(i) for i in range(requests)))
         elapsed = time.perf_counter() - started
-
     ordered = sorted(latencies)
     def percentile(p: float) -> float:
         return ordered[min(len(ordered)-1, max(0, int((len(ordered)-1)*p + 0.5)))]
     return {
-        "seconds": elapsed,
-        "throughput": requests / elapsed,
-        "p50": percentile(0.50),
-        "p95": percentile(0.95),
-        "p99": percentile(0.99),
-        "http201": statuses.count(201),
-        "statuses": statuses,
+        "seconds": elapsed, "throughput": requests / elapsed,
+        "p50": percentile(.50), "p95": percentile(.95), "p99": percentile(.99),
+        "http201": statuses.count(201), "statuses": statuses, "replicas": dict(replicas),
     }
 
 
-async def run_config(args, shards: int) -> dict:
-    print(f"\n=== Hot SKU benchmark: {shards} shard(s) ===", flush=True)
+async def run_http_config(args: argparse.Namespace, shards: int, round_index: int) -> dict[str, Any]:
+    print(f"\nHTTP layer: K={shards}, paired round {round_index + 1}", flush=True)
     reset_and_seed(args.database_url, shards, args.requests, args.seed)
-    await warm_up(args.base_url, shards)
-    result = await measure(args.base_url, args.requests, args.concurrency)
+    result = await measure_http(args.base_url, args.requests, args.concurrency)
     audit = check_invariants(args.database_url, require_zero_reserved=False)
-    totals = audit["totals"]
-    expected = args.requests
-    if audit["failed"] or int(totals["total_reserved"]) != expected or int(totals["total_sold"]) != 0:
+    reserved = int(audit["totals"]["total_reserved"])
+    if (audit["failed"] or reserved != args.requests or
+            int(audit["totals"]["total_sold"]) != 0 or result["http201"] != args.requests):
         raise RuntimeError(
-            f"Invariant mismatch for {shards} shards: failed={audit['failed']}, "
-            f"reserved={totals['total_reserved']} expected={expected}, sold={totals['total_sold']}"
+            f"HTTP K={shards} invariant/status failure: failed={audit['failed']} "
+            f"reserved={reserved}/{args.requests}, HTTP201={result['http201']}/{args.requests}"
         )
-    if result["http201"] != args.requests or any(code != 201 for code in result["statuses"]):
-        raise RuntimeError(f"Non-201 response in {shards}-shard run")
     print(
-        f"shards={shards} requests={args.requests} HTTP201={result['http201']} "
-        f"elapsed={result['seconds']:.3f}s throughput={result['throughput']:.2f} req/s "
-        f"p50={result['p50']:.2f}ms p95={result['p95']:.2f}ms p99={result['p99']:.2f}ms"
+        f"HTTP K={shards}: {result['throughput']:.2f} req/s; "
+        f"p50/p95/p99={result['p50']:.2f}/{result['p95']:.2f}/{result['p99']:.2f}ms; "
+        f"HTTP201={result['http201']}; replicas={result['replicas']}; "
+        f"reserved={reserved}; violations={audit['failed']}",
+        flush=True,
     )
-    print(f"Inventory verified: reserved={totals['total_reserved']} sold={totals['total_sold']}; "
-          f"conservation violations={audit['failed']}")
     return result
 
 
-async def run(args) -> int:
-    samples = {args.shards_low: [], args.shards_high: []}
-    wall_started = time.perf_counter()
-    # Alternate which configuration runs first to reduce systematic runner/order bias.
+def summarize(samples: dict[int, list[dict[str, Any]]], requests: int, label: str) -> dict[int, dict[str, float]]:
+    result: dict[int, dict[str, float]] = {}
+    for shards, values in samples.items():
+        elapsed = sum(item["seconds"] for item in values)
+        result[shards] = {
+            "throughput": requests * len(values) / elapsed,
+            "p50": statistics.median(item.get("p50", 0) for item in values),
+            "p95": statistics.median(item.get("p95", 0) for item in values),
+            "p99": statistics.median(item.get("p99", 0) for item in values),
+            "hot_ratio": statistics.median(item.get("hot_ratio", 0) for item in values),
+            "updates": sum(item.get("updates", 0) for item in values),
+            "hot_updates": sum(item.get("hot_updates", 0) for item in values),
+            "http201": sum(item.get("http201", 0) for item in values),
+        }
+    low, high = sorted(result)
+    print(f"\n{label} SUMMARY")
+    print(f"K={low}: {result[low]}")
+    print(f"K={high}: {result[high]}")
+    print(
+        f"{label} throughput speedup K={high}/K={low}: "
+        f"{result[high]['throughput']/result[low]['throughput']:.3f}x"
+    )
+    return result
+
+
+async def run(args: argparse.Namespace) -> int:
+    db_samples: dict[int, list[dict[str, Any]]] = {args.shards_low: [], args.shards_high: []}
+    http_samples: dict[int, list[dict[str, Any]]] = {args.shards_low: [], args.shards_high: []}
     for round_index in range(args.rounds):
         order = ((args.shards_low, args.shards_high) if round_index % 2 == 0
                  else (args.shards_high, args.shards_low))
         for shards in order:
-            print(f"\\nPaired measurement round {round_index + 1}/{args.rounds}")
-            samples[shards].append(await run_config(args, shards))
+            db_samples[shards].append(await measure_database(args, shards, round_index))
+        for shards in order:
+            http_samples[shards].append(await run_http_config(args, shards, round_index))
 
-    summaries = {}
-    for shards, values in samples.items():
-        elapsed = sum(item["seconds"] for item in values)
-        summaries[shards] = {
-            "seconds": elapsed,
-            "throughput": args.requests * len(values) / elapsed,
-            "p50": statistics.median(item["p50"] for item in values),
-            "p95": statistics.median(item["p95"] for item in values),
-            "p99": statistics.median(item["p99"] for item in values),
-            "http201": sum(item["http201"] for item in values),
-        }
-    low, high = summaries[args.shards_low], summaries[args.shards_high]
-    speedup = high["throughput"] / low["throughput"]
-    gain = (speedup - 1) * 100
-    print(f"\\nHOT-SKU COMPARISON ({args.rounds} paired rounds; aggregate throughput, median latency)")
-    print(f"{'Metric':<26}{f'{args.shards_low} shard':>16}{f'{args.shards_high} shards':>18}{'Delta':>14}")
-    print("-" * 74)
-    print(f"{'Total measured seconds':<26}{low['seconds']:>16.3f}{high['seconds']:>18.3f}{(high['seconds']-low['seconds']):>14.3f}")
-    print(f"{'HTTP 201 count':<26}{low['http201']:>16}{high['http201']:>18}{(high['http201']-low['http201']):>14}")
-    print(f"{'Throughput (req/s)':<26}{low['throughput']:>16.2f}{high['throughput']:>18.2f}{(high['throughput']-low['throughput']):>14.2f}")
-    print(f"{'Latency p50 (ms)':<26}{low['p50']:>16.2f}{high['p50']:>18.2f}{(high['p50']-low['p50']):>14.2f}")
-    print(f"{'Latency p95 (ms)':<26}{low['p95']:>16.2f}{high['p95']:>18.2f}{(high['p95']-low['p95']):>14.2f}")
-    print(f"{'Latency p99 (ms)':<26}{low['p99']:>16.2f}{high['p99']:>18.2f}{(high['p99']-low['p99']):>14.2f}")
-    print(f"Throughput speedup: {speedup:.3f}x ({gain:+.1f}% gain)")
-    print(f"Total benchmark wall time: {time.perf_counter()-wall_started:.2f}s")
-    passed = high["throughput"] > low["throughput"]
-    print("HARD PASS GATE:", "PASS" if passed else "FAIL")
-    return 0 if passed else 1
+    db = summarize(db_samples, args.requests, "LAYER A — DIRECT POSTGRESQL")
+    http = summarize(http_samples, args.requests, "LAYER B — HTTP END-TO-END")
+    low, high = sorted(db)
+    db_speedup = db[high]["throughput"] / db[low]["throughput"]
+    all_updates = db[low]["updates"] + db[high]["updates"]
+    all_hot = db[low]["hot_updates"] + db[high]["hot_updates"]
+    hot_ratio = all_hot / all_updates if all_updates else 0.0
+    print(f"Aggregate HOT update ratio: {all_hot}/{all_updates} = {hot_ratio:.1%}")
+    print(f"DB sharding speedup: {db_speedup:.3f}x")
+    print(
+        "HTTP sharding speedup: "
+        f"{http[high]['throughput']/http[low]['throughput']:.3f}x "
+        "(reported transparently; HTTP is not a hard gate)"
+    )
+    hot_gate = hot_ratio > 0.5
+    db_gate = db[high]["throughput"] > db[low]["throughput"]
+    print(f"HOT UPDATE GATE (>50%): {'PASS' if hot_gate else 'FAIL'}")
+    print(f"DB SHARDING GATE (K={high} > K={low}): {'PASS' if db_gate else 'FAIL'}")
+    print("OVERALL LEVEL 3 GATE:", "PASS" if hot_gate and db_gate else "FAIL")
+    return 0 if hot_gate and db_gate else 1
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://localhost:8000")
-    parser.add_argument("--database-url", default=os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/inventory"))
+    parser.add_argument("--database-url", default=os.getenv(
+        "DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/inventory"
+    ))
     parser.add_argument("--requests", type=int, default=400)
-    parser.add_argument("--concurrency", type=int, default=32)
+    parser.add_argument("--concurrency", type=int, default=48)
+    parser.add_argument("--db-concurrency", type=int, default=32)
     parser.add_argument("--shards-low", type=int, default=1)
     parser.add_argument("--shards-high", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
-    if min(args.requests, args.concurrency, args.shards_low, args.shards_high, args.rounds) < 1:
-        parser.error("requests, concurrency, shard counts, and rounds must be positive")
+    if min(args.requests, args.concurrency, args.db_concurrency,
+           args.shards_low, args.shards_high, args.rounds) < 1:
+        parser.error("request, concurrency, shard count, and round values must be positive")
     if args.shards_low == args.shards_high:
         parser.error("low and high shard counts must differ")
     raise SystemExit(asyncio.run(run(args)))

@@ -132,9 +132,10 @@ CREATE INDEX IF NOT EXISTS idx_orders_saga_recovery
     ON orders (lease_expires_at)
     WHERE status IN ('PAYMENT_PENDING', 'PAYMENT_SUCCEEDED', 'ALLOCATING');
 
-CREATE INDEX IF NOT EXISTS idx_shards_sku_available
-    ON inventory_shards (sku_id, node_id)
-    WHERE available > 0;
+-- The primary key already supports (sku_id,node_id) prefix lookups. Do not
+-- index the mutable available counter: that would block HOT updates.
+DROP INDEX IF EXISTS idx_shards_sku_available;
+ALTER TABLE inventory_shards SET (fillfactor = 70);
 
 -- Additional hot-path lookup indexes.
 CREATE INDEX IF NOT EXISTS idx_reservation_items_reservation

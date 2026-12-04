@@ -128,7 +128,8 @@ async def test_stuck_payment_pending_silently_uncharged_is_compensated(db):
 def test_test_only_crash_hook_sends_sigkill_only_when_enabled(monkeypatch):
     calls=[]
     monkeypatch.setattr(saga.os,"getpid",lambda:1234)
-    monkeypatch.setattr(saga.os,"kill",lambda pid,sig:calls.append((pid,sig)))
+    monkeypatch.setattr(saga.os,"kill",lambda pid,sig:calls.append(("kill",pid,sig)))
+    monkeypatch.setattr(saga.os,"_exit",lambda code:calls.append(("exit",code)))
     monkeypatch.setattr(logging,"shutdown",lambda:None)
     disabled=Settings(enable_test_hooks=False)
     saga.crash_after_payment_if_requested(disabled,"true")
@@ -137,4 +138,4 @@ def test_test_only_crash_hook_sends_sigkill_only_when_enabled(monkeypatch):
     saga.crash_after_payment_if_requested(enabled,"false")
     assert calls==[]
     saga.crash_after_payment_if_requested(enabled,"true")
-    assert calls==[(1234,signal.SIGKILL)]
+    assert calls==[("kill",1234,signal.SIGKILL),("exit",137)]

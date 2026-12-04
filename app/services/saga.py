@@ -312,4 +312,9 @@ def crash_after_payment_if_requested(settings: Settings, header_value: str | Non
             except Exception:
                 pass
         logging.shutdown()
-        os.kill(os.getpid(), signal.SIGKILL)
+        try:
+            os.kill(os.getpid(), signal.SIGKILL)
+        except OSError:
+            logger.exception("SIGKILL delivery failed; forcing immediate process exit")
+        # SIGKILL is uncatchable; this is a final guard for unusual PID-1 runtimes.
+        os._exit(137)

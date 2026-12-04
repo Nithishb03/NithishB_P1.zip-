@@ -8,26 +8,29 @@ The service reserves sellable inventory across warehouses and stores, coordinate
  Client / Test Harness
           |
           v
-   Nginx :8000
-   (round-robin; passive failover)
-       /       \
-      v         v
-   api-1       api-2
-   FastAPI     FastAPI
-   | workers:  | workers:
-   | - expiry  | - expiry
-   | - payment | - payment
-   |   reconcile - reconcile
-   | - saga    | - saga
-   |   recovery  recovery
-      \         /
-       v       v
-     PostgreSQL 17  <---->  payment-mock (FastAPI)
-     (single source          80% success / 15% decline /
-      of truth)              5% timeout or unknown
+      Nginx :8000
+  (round-robin; passive failover)
+          |
+       +--+--+
+       v     v
+     api-1  api-2
+     FastAPI FastAPI
+     |       |
+     |       +-- Expiry Sweeper
+     |       +-- Payment Reconciler
+     |       +-- Saga Recovery
+     +---------- Expiry Sweeper
+     +---------- Payment Reconciler
+     +---------- Saga Recovery
+       |     |
+       |     +-------------------+
+       v                         v
+ PostgreSQL 17              payment-mock
+ (single source of truth)   (FastAPI; 80% success,
+                             15% decline, 5% timeout/unknown; timeout outcomes are split 50/50 between silently charged and uncharged)
 ```
 
-Each API replica runs the same worker loops. PostgreSQL row claims using `FOR UPDATE SKIP LOCKED` prevent both replicas from processing the same work item concurrently. Nginx uses passive upstream failure detection (`max_fails=1 fail_timeout=2s`); it does not make API state sticky.
+Both API replicas call payment-mock over HTTP only after committing and releasing database locks. Each replica runs the same worker loops. PostgreSQL row claims using `FOR UPDATE SKIP LOCKED` prevent both replicas from processing the same work item concurrently. Nginx uses passive upstream failure detection (`max_fails=1 fail_timeout=2s`); it does not make API state sticky.
 
 ## 2. The four hard cores
 
@@ -39,9 +42,9 @@ Each shard stores its own `initial_sellable`, `available`, `reserved`, and `sold
 
 ### 2.2 Payment unknown is not payment success or failure
 
-A network timeout only means the caller did not receive a definitive answer. The payment service may have charged the customer and lost the response, or may not have charged at all. Treating timeout as decline risks releasing stock after a real charge; treating it as success risks confirming an unpaid order.
+A network timeout only means the caller did not receive a definitive answer. The payment service may have charged the customer and lost the response, or may not have charged at all. Treating timeout as decline risks releasing stock after a real charge; treating timeout as success risks confirming an unpaid order.
 
-Checkout therefore persists `PAYMENT_PENDING` and moves the reservation to `CHECKOUT_LOCKED` before calling payment-mock. The database transaction commits and releases all row locks before the HTTP request. A definitive response advances to `PAYMENT_SUCCEEDED` or `PAYMENT_DECLINED`; an ambiguous timeout advances to `PAYMENT_UNKNOWN` while stock remains held. The reconciler queries `GET /charges/{charge_key}` (the stable order ID is the charge key), then records the definitive result transactionally. Unknown charges are retried with bounded backoff; they are never guessed.
+Checkout therefore persists `PAYMENT_PENDING` and moves the reservation to `CHECKOUT_LOCKED` before calling payment-mock. The database transaction commits and releases all row locks before the HTTP request. A definitive response advances to `PAYMENT_SUCCEEDED` or `PAYMENT_DECLINED`; an ambiguous timeout advances to `PAYMENT_UNKNOWN` while stock remains held. The reconciler queries `GET /charges/{order_id}` (the order ID is the stable charge key), then records the definitive result transactionally. Unknown charges are retried with bounded backoff; they are never guessed.
 
 ### 2.3 Set-cover allocation optimization
 

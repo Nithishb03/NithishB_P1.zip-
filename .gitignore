@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# Archives
+*.zip
+
+# Docker / local runtime data
+.docker/
+docker-data/
+volumes/
+*.log
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store

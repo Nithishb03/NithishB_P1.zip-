@@ -68,7 +68,7 @@ docker compose exec api-1 python -m harness.eval_allocation --orders 250 --seed 
 docker compose exec api-1 python -m harness.benchmark_hot_sku \
   --base-url http://nginx \
   --database-url postgresql://postgres:postgres@postgres:5432/inventory \
-  --requests 400 --concurrency 32 --shards-low 1 --shards-high 8
+  --requests 400 --concurrency 48 --rounds 3 --shards-low 1 --shards-high 8
 
 # Standalone six-invariant verifier (sixth check is a skip unless flag supplied)
 docker compose exec api-1 python -m harness.check_invariants

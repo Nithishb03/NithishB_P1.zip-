@@ -39,6 +39,7 @@ def reset_and_seed(database_url: str, shards: int, requests: int, seed: int) -> 
                    (sku_id,node_id,shard_id,initial_sellable,available,reserved,sold)
                    VALUES (%s,%s,%s,%s,%s,%s,%s)""", rows
             )
+        cur.execute("ANALYZE inventory_shards")
 
 
 async def warm_up(base_url: str, shards: int) -> None:
@@ -58,6 +59,7 @@ async def warm_up(base_url: str, shards: int) -> None:
         cur.execute("DELETE FROM idempotency_keys WHERE key LIKE %s", (prefix + "-%",))
         cur.execute("DELETE FROM inventory_shards WHERE sku_id=%s", (WARM_SKU,))
         cur.execute("DELETE FROM inventory_nodes WHERE sku_id=%s", (WARM_SKU,))
+        cur.execute("ANALYZE inventory_shards")
 
 
 async def measure(base_url: str, requests: int, concurrency: int) -> dict:

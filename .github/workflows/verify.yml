@@ -67,7 +67,7 @@ jobs:
           docker compose exec -T api-1 python -m harness.benchmark_hot_sku \
             --base-url http://nginx \
             --database-url postgresql://postgres:postgres@postgres:5432/inventory \
-            --requests 400 --concurrency 32 --shards-low 1 --shards-high 8
+            --requests 400 --concurrency 48 --rounds 3 --shards-low 1 --shards-high 8
 
       - name: Install host-side chaos harness dependencies
         run: python -m pip install httpx "psycopg[binary]" pydantic pydantic-settings

@@ -1,6 +1,7 @@
 """Atomic sharded inventory reserve/release and read operations."""
 from __future__ import annotations
 from collections import defaultdict
+import random
 from typing import Any
 from uuid import UUID, uuid4
 from fastapi.encoders import jsonable_encoder
@@ -13,42 +14,39 @@ class _ReplanRequired(Exception):
     def __init__(self, failed: dict[str, set[str]]):
         self.failed = failed
 
-async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, qty: int):
-    # Fast path: do not wait behind a busy shard. A successful lock isolates
-    # this reservation to one counter row.
-    await cur.execute("""
-        SELECT shard_id, available FROM inventory_shards
-        WHERE sku_id=%s AND node_id=%s AND available >= %s
-        ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED
-    """, (sku, node, qty))
-    row = await cur.fetchone()
-
-    if row is None:
-        # A skipped row is not evidence of insufficient stock: every eligible
-        # shard may simply be busy. Wait for ONE eligible shard before treating
-        # the request as fragmented. This preserves the K-shard concurrency
-        # benefit instead of taking all K locks for ordinary qty=1 traffic.
+async def _take_from_node(cur: Any, sku: str, node: str, qty: int,
+                           available_shard_ids: list[int] | None = None):
+    """Deduct stock with an O(1) PK update, then bounded fallback paths."""
+    shard_ids = list(available_shard_ids or [])
+    if shard_ids:
+        target_shard = random.choice(shard_ids)
         await cur.execute("""
-            SELECT shard_id, available FROM inventory_shards
-            WHERE sku_id=%s AND node_id=%s AND available >= %s
-            ORDER BY random() LIMIT 1 FOR UPDATE
-        """, (sku, node, qty))
+            UPDATE inventory_shards
+            SET available=available-%s, reserved=reserved+%s
+            WHERE sku_id=%s AND node_id=%s AND shard_id=%s AND available >= %s
+            RETURNING shard_id
+        """, (qty, qty, sku, node, target_shard, qty))
         row = await cur.fetchone()
+        if row:
+            return [{"sku_id":sku,"node_id":node,"shard_id":int(row[0]),"qty":qty}]
 
+    await cur.execute("""
+        WITH picked AS (
+            SELECT shard_id FROM inventory_shards
+            WHERE sku_id=%s AND node_id=%s AND available >= %s
+            ORDER BY shard_id ASC LIMIT 1 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE inventory_shards s
+        SET available=s.available-%s, reserved=s.reserved+%s
+        FROM picked
+        WHERE s.sku_id=%s AND s.node_id=%s AND s.shard_id=picked.shard_id
+        RETURNING s.shard_id
+    """, (sku, node, qty, qty, qty, sku, node))
+    row = await cur.fetchone()
     if row:
-        shard = row[0]
-        await cur.execute("""
-            UPDATE inventory_shards SET available=available-%s, reserved=reserved+%s
-            WHERE sku_id=%s AND node_id=%s AND shard_id=%s
-        """, (qty, qty, sku, node, shard))
-        await cur.execute("""
-            INSERT INTO reservation_items(reservation_id,sku_id,node_id,shard_id,qty)
-            VALUES (%s,%s,%s,%s,%s)
-        """, (reservation_id, sku, node, shard, qty))
-        return [{"sku_id":sku,"node_id":node,"shard_id":shard,"qty":qty}]
+        return [{"sku_id":sku,"node_id":node,"shard_id":int(row[0]),"qty":qty}]
 
-    # Tail path only: no individual shard can satisfy qty. Lock every
-    # non-empty shard in canonical order and consolidate fragmented stock.
+    # Fragmentation or all eligible shards momentarily busy: lock in PK order.
     await cur.execute("""
         SELECT shard_id, available FROM inventory_shards
         WHERE sku_id=%s AND node_id=%s AND available>0
@@ -63,11 +61,7 @@ async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, q
                 UPDATE inventory_shards SET available=available-%s, reserved=reserved+%s
                 WHERE sku_id=%s AND node_id=%s AND shard_id=%s
             """, (take, take, sku, node, shard))
-            await cur.execute("""
-                INSERT INTO reservation_items(reservation_id,sku_id,node_id,shard_id,qty)
-                VALUES (%s,%s,%s,%s,%s)
-            """, (reservation_id, sku, node, shard, take))
-            result.append({"sku_id":sku,"node_id":node,"shard_id":shard,"qty":take})
+            result.append({"sku_id":sku,"node_id":node,"shard_id":int(shard),"qty":take})
             remaining -= take
             if remaining == 0:
                 return result
@@ -77,7 +71,7 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                         customer_lon: float | None, ttl_seconds: int, idempotency_key: str,
                         reservation_status: str = "ACTIVE",
                         complete_idempotency: bool = True):
-    """Reserve the solver's complete multi-SKU plan under shard row locks."""
+    """Reserve the solver's complete multi-SKU plan under canonical shard locks."""
     ordered = sorted(items, key=lambda x: x.sku_id)
     excluded: dict[str, set[str]] = defaultdict(set)
     for attempt in range(3):
@@ -85,31 +79,40 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
         try:
             async with conn.transaction():
                 async with conn.cursor() as cur:
-                    await cur.execute("""
-                        INSERT INTO reservations(id,idempotency_key,status,expires_at,customer_lat,customer_lon)
-                        VALUES (%s,%s,%s,NOW()+(%s*INTERVAL '1 second'),%s,%s)
-                        RETURNING expires_at
-                    """, (reservation_id,idempotency_key,reservation_status,ttl_seconds,customer_lat,customer_lon))
-                    expires_at = (await cur.fetchone())[0]
                     plan = await plan_allocation(conn, ordered, customer_lat, customer_lon, excluded)
+                    shard_map = {(candidate.node_id, sku): ids
+                                 for candidate in plan["candidates"]
+                                 for sku, ids in candidate.available_shard_ids.items()}
                     allocations = []
-                    # Acquire node/shard locks in a stable SKU then node order.
                     for line in sorted(plan["lines"], key=lambda x:(x.sku_id,x.node_id)):
-                        taken = await _take_from_node(cur,reservation_id,line.sku_id,
-                                                      line.node_id,line.qty)
+                        taken = await _take_from_node(
+                            cur, line.sku_id, line.node_id, line.qty,
+                            shard_map.get((line.node_id, line.sku_id), []))
                         if taken is None:
                             raise _ReplanRequired({line.sku_id:{line.node_id}})
                         allocations.extend(taken)
                     allocations.sort(key=lambda x:(x["sku_id"],x["node_id"],x["shard_id"]))
-                    explanation = dict(plan["explanation"])
+                    # Counter deductions happen before parent/child inserts; all
+                    # writes and idempotency completion still commit atomically.
+                    await cur.execute("""
+                        INSERT INTO reservations(id,idempotency_key,status,expires_at,customer_lat,customer_lon)
+                        VALUES (%s,%s,%s,NOW()+(%s*INTERVAL '1 second'),%s,%s)
+                        RETURNING expires_at
+                    """, (reservation_id,idempotency_key,reservation_status,ttl_seconds,
+                          customer_lat,customer_lon))
+                    expires_at = (await cur.fetchone())[0]
+                    await cur.executemany("""
+                        INSERT INTO reservation_items(reservation_id,sku_id,node_id,shard_id,qty)
+                        VALUES (%s,%s,%s,%s,%s)
+                    """, [(reservation_id,x["sku_id"],x["node_id"],x["shard_id"],x["qty"])
+                          for x in allocations])
                     response_payload = jsonable_encoder({
                         "reservation_id": reservation_id, "status": reservation_status,
-                        "expires_at": expires_at, "items": allocations,
-                    })
+                        "expires_at": expires_at, "items": allocations})
                     await cur.execute("""
                         UPDATE reservations SET allocation_explanation=%s,updated_at=NOW()
                         WHERE id=%s
-                    """,(Jsonb(explanation),reservation_id))
+                    """,(Jsonb(dict(plan["explanation"])),reservation_id))
                     if complete_idempotency:
                         await complete_in_cur(cur, idempotency_key, 201, response_payload)
                     return response_payload

@@ -24,6 +24,7 @@ class NodeCandidate:
     sellable: dict[str, int]
     initial_qty: dict[str, int] = field(default_factory=dict)
     safety_stock: dict[str, int] = field(default_factory=dict)
+    available_shard_ids: dict[str, list[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ def solve_allocation(
     demand: dict[str, int], candidates: list[NodeCandidate],
     time_limit_ms: float = 20.0, node_limit: int = 2000,
     pinned_nodes: dict[str, str] | None = None,
+    compute_baseline: bool = True,
 ) -> AllocationResult:
     """Bounded lexicographic set-cover: shipment count first, then distance."""
     t0 = time.perf_counter()
@@ -120,7 +122,7 @@ def solve_allocation(
         chosen = sorted(pinned_ids)
         explanation = _explanation(demand, candidates, lines, chosen, pinned_dist, 0,
                                    0, time.perf_counter()-t0, time_limit_ms, node_limit,
-                                   True, "pinned_only", None)
+                                   True, "pinned_only", None, compute_baseline)
         return AllocationResult(lines, len(chosen), pinned_dist, explanation)
 
     filtered = [n for n in candidates if any(int(n.sellable.get(s, 0)) > 0 for s in remaining)]
@@ -241,12 +243,12 @@ def solve_allocation(
     elapsed = (time.perf_counter()-t0)*1000
     explanation = _explanation(demand, candidates, lines, sorted(chosen_ids), total_dist,
                                len(dominated), nodes_explored, elapsed, time_limit_ms,
-                               node_limit, proven, strategy, (remaining, selected, dominated, by_id))
+                               node_limit, proven, strategy, (remaining, selected, dominated, by_id), compute_baseline)
     return AllocationResult(lines, len(chosen_ids), total_dist, explanation)
 
 
 def _explanation(demand, candidates, lines, chosen_ids, total_dist, dominated, explored,
-                 elapsed, time_limit_ms, node_limit, proven, strategy, context):
+                 elapsed, time_limit_ms, node_limit, proven, strategy, context, compute_baseline=True):
     chosen_map = {}
     for line in lines:
         chosen_map.setdefault(line.node_id, []).append({"sku_id": line.sku_id, "qty": line.qty})
@@ -292,16 +294,19 @@ def _explanation(demand, candidates, lines, chosen_ids, total_dist, dominated, e
                     break
         skipped.append({"node_id":node.node_id,"distance_km":node.distance_km,
                         "reason":reason,"detail":detail})
-    try:
-        baseline = solve_naive_greedy(demand, candidates)
-        baseline_cmp = {"naive_greedy_shipments":baseline.shipment_count,
-                        "naive_greedy_distance_km":baseline.total_distance_km,
-                        "shipments_saved":baseline.shipment_count-len(chosen_ids),
-                        "distance_delta_km":baseline.total_distance_km-total_dist,
-                        "beat_greedy":len(chosen_ids)<baseline.shipment_count}
-    except OutOfStockError:
-        baseline_cmp = {"naive_greedy_shipments":None,"naive_greedy_distance_km":None,
-                        "shipments_saved":None,"distance_delta_km":None,"beat_greedy":False}
+    if not compute_baseline:
+        baseline_cmp = {"skipped":"Pinned-node request; no alternative allocation baseline computed"}
+    else:
+        try:
+            baseline = solve_naive_greedy(demand, candidates)
+            baseline_cmp = {"naive_greedy_shipments":baseline.shipment_count,
+                            "naive_greedy_distance_km":baseline.total_distance_km,
+                            "shipments_saved":baseline.shipment_count-len(chosen_ids),
+                            "distance_delta_km":baseline.total_distance_km-total_dist,
+                            "beat_greedy":len(chosen_ids)<baseline.shipment_count}
+        except OutOfStockError:
+            baseline_cmp = {"naive_greedy_shipments":None,"naive_greedy_distance_km":None,
+                            "shipments_saved":None,"distance_delta_km":None,"beat_greedy":False}
     return {"shipment_count":len(chosen_ids),"total_distance_km":total_dist,
             "chosen_nodes":chosen,"skipped_closer_nodes":skipped,
             "baseline_comparison":baseline_cmp,
@@ -314,9 +319,9 @@ def _explanation(demand, candidates, lines, chosen_ids, total_dist, dominated, e
 async def plan_allocation(conn: Any, items: list[Any], customer_lat: float | None,
                           customer_lon: float | None,
                           excluded_nodes: dict[str, set[str]] | None = None) -> dict[str, Any]:
-    """Read one inventory snapshot and return a single order-level optimized plan."""
-    demand = {}
-    pinned = {}
+    """Read candidates; fully pinned orders use only their requested SKU/node pairs."""
+    demand: dict[str, int] = {}
+    pinned: dict[str, str] = {}
     for item in items:
         sku = item["sku_id"] if isinstance(item, dict) else item.sku_id
         qty = item["qty"] if isinstance(item, dict) else item.qty
@@ -325,29 +330,49 @@ async def plan_allocation(conn: Any, items: list[Any], customer_lat: float | Non
         if preferred:
             pinned[sku] = preferred
     excluded_nodes = excluded_nodes or {}
+    fully_pinned = len(pinned) == len(demand)
     async with conn.cursor() as cur:
-        await cur.execute("""
-            SELECT inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,
-                   inv.safety_stock,COALESCE(SUM(sh.available),0)::INTEGER
-            FROM inventory_nodes inv JOIN nodes n ON n.node_id=inv.node_id
-            LEFT JOIN inventory_shards sh ON sh.sku_id=inv.sku_id AND sh.node_id=inv.node_id
-            WHERE inv.sku_id=ANY(%s)
-            GROUP BY inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,inv.safety_stock
-        """,(list(demand),))
+        if fully_pinned:
+            pairs = sorted((sku, node) for sku, node in pinned.items())
+            predicate = " OR ".join("(inv.sku_id=%s AND inv.node_id=%s)" for _ in pairs)
+            params = [value for pair in pairs for value in pair]
+            await cur.execute(f"""
+                SELECT inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,
+                       inv.safety_stock,COALESCE(SUM(sh.available),0)::INTEGER,
+                       COALESCE(array_agg(sh.shard_id) FILTER (WHERE sh.available>0), ARRAY[]::INTEGER[])
+                FROM inventory_nodes inv JOIN nodes n ON n.node_id=inv.node_id
+                LEFT JOIN inventory_shards sh ON sh.sku_id=inv.sku_id AND sh.node_id=inv.node_id
+                WHERE {predicate}
+                GROUP BY inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,inv.safety_stock
+            """, params)
+        else:
+            await cur.execute("""
+                SELECT inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,
+                       inv.safety_stock,COALESCE(SUM(sh.available),0)::INTEGER,
+                       COALESCE(array_agg(sh.shard_id) FILTER (WHERE sh.available>0), ARRAY[]::INTEGER[])
+                FROM inventory_nodes inv JOIN nodes n ON n.node_id=inv.node_id
+                LEFT JOIN inventory_shards sh ON sh.sku_id=inv.sku_id AND sh.node_id=inv.node_id
+                WHERE inv.sku_id=ANY(%s)
+                GROUP BY inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,inv.safety_stock
+            """, (list(demand),))
         rows=await cur.fetchall()
     grouped={}
-    for node,typ,lat,lon,sku,initial,safety,available in rows:
-        rec=grouped.setdefault(node,{"node_type":typ,"lat":lat,"lon":lon,"sellable":{},"initial":{},"safety":{}})
+    for node,typ,lat,lon,sku,initial,safety,available,shard_ids in rows:
+        rec=grouped.setdefault(node,{"node_type":typ,"lat":lat,"lon":lon,"sellable":{},
+                                     "initial":{},"safety":{},"shards":{}})
         rec["sellable"][sku]=int(available)
         rec["initial"][sku]=int(initial)
         rec["safety"][sku]=int(safety)
+        rec["shards"][sku]=list(shard_ids or [])
     candidates=[]
     for node,rec in grouped.items():
         dist=haversine_km(customer_lat,customer_lon,rec["lat"],rec["lon"]) if customer_lat is not None else 0.0
-        candidates.append(NodeCandidate(node,rec["node_type"],dist,rec["sellable"],rec["initial"],rec["safety"]))
+        candidates.append(NodeCandidate(node,rec["node_type"],dist,rec["sellable"],
+                                        rec["initial"],rec["safety"],rec["shards"]))
     if excluded_nodes:
         candidates=[NodeCandidate(n.node_id,n.node_type,n.distance_km,
                     {s:(0 if n.node_id in excluded_nodes.get(s,set()) else q) for s,q in n.sellable.items()},
-                    n.initial_qty,n.safety_stock) for n in candidates]
-    result=solve_allocation(demand,candidates,pinned_nodes=pinned)
+                    n.initial_qty,n.safety_stock,n.available_shard_ids) for n in candidates]
+    result=solve_allocation(demand,candidates,pinned_nodes=pinned,
+                            compute_baseline=not fully_pinned)
     return {"lines":result.lines,"explanation":result.explanation,"candidates":candidates}

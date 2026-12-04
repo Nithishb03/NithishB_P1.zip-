@@ -83,7 +83,9 @@ async def create_reservation(
     request_hash = canonical_request_hash(RESERVATION_ENDPOINT, payload_dict)
 
     try:
-        claim = await claim_or_wait(pool, key, RESERVATION_ENDPOINT, request_hash)
+        claim = await claim_or_wait(pool, key, RESERVATION_ENDPOINT, request_hash,
+                                    settings.idempotency_lease_seconds,
+                                    settings.idempotency_wait_timeout_seconds)
 
         if claim.action == Action.REPLAY:
             return JSONResponse(status_code=claim.response_status, content=claim.response_body)

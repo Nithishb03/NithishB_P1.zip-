@@ -52,8 +52,8 @@ async def claim_or_wait(
     key: str,
     endpoint: str,
     request_hash: str,
-    lease_seconds: int = 15,
-    wait_timeout_seconds: float = 12.0,
+    lease_seconds: int = 10,
+    wait_timeout_seconds: float = 14.0,
     poll_interval_seconds: float = 0.05,
 ) -> ClaimResult:
     """Claim, replay, or take over an expired idempotency lease."""

@@ -62,7 +62,7 @@ The summary includes `initial_qty`, `safety_stock`, `sellable_available`, `avail
 
 Both API replicas run the expiry sweeper. It claims due `ACTIVE` reservations with `FOR UPDATE SKIP LOCKED`, restores the associated shard counters in canonical order, and marks reservations `EXPIRED`. It never expires `CHECKOUT_LOCKED`, `COMMITTED`, or already terminal reservations.
 
-The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTERVAL_SECONDS`.
+The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTERVAL_SECONDS`. Both replicas also run a saga recovery worker every 2 seconds. It claims expired `PAYMENT_PENDING`, `PAYMENT_SUCCEEDED`, and `ALLOCATING` leases with `FOR UPDATE SKIP LOCKED`, commits the lease bump, and then marks pending payments unknown or idempotently finalizes successful payments. The default saga lease is 10 seconds.
 
 ## Checkout saga and payment reconciliation
 
@@ -96,7 +96,7 @@ Checkout status codes:
 
 The checkout saga commits its initial order/reservation transition before contacting payment-mock. No PostgreSQL transaction or row lock is held during payment HTTP I/O. Unknown outcomes are reconciled using short claim-and-bump transactions with `FOR UPDATE SKIP LOCKED`; the provider call happens after the claim transaction commits. Both replicas run this reconciler and the expiry sweeper.
 
-The deterministic payment test outcomes are forwarded only when `ENABLE_TEST_HOOKS=true`: `succeed`, `decline`, `timeout_charged`, and `timeout_uncharged`.
+The deterministic payment test outcomes are forwarded only when `ENABLE_TEST_HOOKS=true`: `succeed`, `decline`, `timeout_charged`, and `timeout_uncharged`. The test-only `X-Test-Crash-After-Payment: true` header sends SIGKILL immediately after the durable `PAYMENT_SUCCEEDED` transition and before allocation starts.
 
 ## Allocation solver benchmark\n\nThe allocator uses a bounded Branch-and-Bound set-cover search. Its lexicographic objective minimizes unique shipment nodes first, then total node distance. The solver explanation is persisted with each reservation and copied onto the order at checkout. Run the deterministic omnichannel split-shipment benchmark with:\n\n```bash\npython -m harness.eval_allocation --orders 250 --seed 42\n```\n\nCI runs the same benchmark after the integration suite.\n\n## GitHub Actions cloud verification
 
@@ -110,7 +110,7 @@ CI also runs `python -m compileall -q app harness tests` before building the run
 
 ## Phase boundary
 
-Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Phase 4 adds cross-replica idempotency. Phase 5 adds the checkout saga, payment-decline compensation, and PAYMENT_UNKNOWN reconciliation. The optimized Branch-and-Bound allocator remains Phase 6 work; saga crash-recovery workers and kill-9 chaos tests remain Phase 7 work.
+Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Phase 4 adds cross-replica idempotency. Phase 5 adds the checkout saga, payment-decline compensation, and PAYMENT_UNKNOWN reconciliation. Phase 6 adds the bounded Branch-and-Bound allocator and Level 3 explanation API. Phase 7 adds expired-lease saga recovery, the standalone invariant checker, deterministic SIGKILL testing, and the full load/replay/chaos harness.
 
 ## Stop
 
@@ -119,3 +119,31 @@ docker compose down
 # Destructive: also removes the database volume
 docker compose down -v
 ```
+
+
+## Phase 7 crash recovery and chaos verification
+
+The Postgres and payment-mock services publish host ports `5432` and `8001`. API replica `api-1` is published on host port `8002` for the deterministic crash demonstration. The API replicas intentionally have no automatic restart policy: after `docker compose kill -s KILL api-1`, Nginx routes traffic to `api-2` and the surviving workers recover orphaned saga leases.
+
+Run the standalone invariant checker:
+
+```bash
+python -m harness.check_invariants
+python -m harness.check_invariants --require-zero-reserved
+```
+
+Run the real mid-saga SIGKILL demonstration against `api-1`:
+
+```bash
+python -m harness.crash_demo --api1-url http://localhost:8002 --database-url postgresql://postgres:postgres@localhost:5432/inventory --payment-url http://localhost:8001
+```
+
+Run the complete 5,000-checkout load, 500 exact idempotency replays, and live replica-kill exercise:
+
+```bash
+python -m harness.load_and_chaos --base-url http://localhost:8000 --database-url postgresql://postgres:postgres@localhost:5432/inventory --payment-url http://localhost:8001 --total-checkouts 5000 --concurrency 80 --replays 500 --kill-after 1500 --kill-cmd "docker compose kill -s KILL api-1" --settle-timeout 120 --seed 42
+```
+
+The chaos harness resets the deterministic 1,200-sellable-unit seed and payment mock, verifies inventory/ledger invariants, records application outcomes, kills `api-1` once the completion threshold is crossed, replays 500 sampled keys through Nginx, waits for reserved stock and in-flight sagas to drain, and requires a zero-reserved invariant pass. It tolerates transient transport failures around the kill event and reports them separately.
+
+GitHub Actions runs unit and live crash-recovery tests, the allocation benchmark, the direct `api-1` SIGKILL demonstration, and the full host-side 5,000-checkout chaos harness. API replicas have no auto-restart policy so the run can verify that `api-2` alone survives and recovers work.

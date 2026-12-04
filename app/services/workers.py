@@ -1,13 +1,17 @@
-"""Cooperating reservation expiry and payment reconciliation workers."""
+"""Cooperating expiry, payment reconciliation, and saga crash-recovery workers."""
 from __future__ import annotations
 import asyncio
 import logging
 import httpx
 from app.config import Settings
 from app.services.inventory import release_reservation_shards
-from app.services.saga import mark_payment_succeeded, finalize_order_allocation, compensate_order_decline
+from app.services.saga import (
+    mark_payment_succeeded, finalize_order_allocation,
+    compensate_order_decline, mark_payment_unknown,
+)
 
 logger=logging.getLogger(__name__)
+
 
 async def expiry_sweeper(pool, interval_seconds: float=1.0):
     while True:
@@ -54,7 +58,6 @@ async def reconcile_unknown_payments(pool,settings:Settings,client:httpx.AsyncCl
                                     reconcile_attempts=reconcile_attempts+1,updated_at=NOW()
                                 WHERE id=ANY(%s) AND status='PAYMENT_UNKNOWN'
                             """,(ids,))
-            # The claim transaction is committed before any payment HTTP request.
             for order_id,attempts in claimed:
                 try:
                     response=await client.get(
@@ -96,10 +99,61 @@ async def reconcile_unknown_payments(pool,settings:Settings,client:httpx.AsyncCl
         await asyncio.sleep(settings.reconcile_interval_seconds)
 
 
+async def saga_recovery_loop(pool,settings:Settings):
+    """Claim expired saga leases, commit the lease bump, then recover without holding locks."""
+    while True:
+        try:
+            claimed=[]
+            async with pool.connection() as conn:
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await cur.execute("""
+                            SELECT id,status
+                            FROM orders
+                            WHERE status IN ('PAYMENT_PENDING','PAYMENT_SUCCEEDED','ALLOCATING')
+                              AND lease_expires_at IS NOT NULL
+                              AND lease_expires_at <= NOW()
+                            ORDER BY lease_expires_at ASC
+                            LIMIT 25
+                            FOR UPDATE SKIP LOCKED
+                        """)
+                        claimed=await cur.fetchall()
+                        if claimed:
+                            ids=[row[0] for row in claimed]
+                            await cur.execute("""
+                                UPDATE orders
+                                SET lease_expires_at=NOW()+make_interval(secs => %s),
+                                    updated_at=NOW()
+                                WHERE id=ANY(%s)
+                            """,(settings.saga_lease_seconds,ids))
+            # The short claim-and-bump transaction is committed before recovery work.
+            for order_id,state in claimed:
+                try:
+                    if state=="PAYMENT_PENDING":
+                        await mark_payment_unknown(pool,order_id)
+                    elif state in ("PAYMENT_SUCCEEDED","ALLOCATING"):
+                        await finalize_order_allocation(pool,order_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Saga crash recovery failed for order %s (%s)",order_id,state)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Saga recovery poll failed")
+        await asyncio.sleep(settings.recovery_interval_seconds)
+
+
 def start_expiry_worker(pool,settings:Settings)->asyncio.Task:
     return asyncio.create_task(expiry_sweeper(pool,settings.expiry_sweep_interval_seconds),
                                name=f"expiry-sweeper-{settings.replica_id}")
 
+
 def start_payment_reconciler(pool,settings:Settings,client:httpx.AsyncClient)->asyncio.Task:
     return asyncio.create_task(reconcile_unknown_payments(pool,settings,client),
                                name=f"payment-reconciler-{settings.replica_id}")
+
+
+def start_saga_recovery_worker(pool,settings:Settings)->asyncio.Task:
+    return asyncio.create_task(saga_recovery_loop(pool,settings),
+                               name=f"saga-recovery-{settings.replica_id}")

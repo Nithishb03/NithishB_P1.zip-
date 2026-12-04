@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import logging
+import os
+import signal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -14,6 +17,8 @@ from app.schemas import CheckoutRequest
 from app.services.allocator import haversine_km
 from app.services.idempotency import complete_in_cur
 from app.services.inventory import OutOfStockError, release_reservation_shards, reserve_items
+
+logger = logging.getLogger(__name__)
 
 
 def _order_body(order_id, reservation_id, state, payment_ref, allocations, created_at, updated_at):
@@ -136,7 +141,9 @@ async def finalize_order_allocation(pool, order_id: UUID):
                     return 201,body
                 if state not in ("PAYMENT_SUCCEEDED","ALLOCATING"):
                     body=await _get_order_body(cur,order_id)
-                    return 409,body or {"error":"ORDER_NOT_READY","status":state}
+                    body=body or {"error":"ORDER_NOT_READY","status":state}
+                    await _complete_if_in_progress(cur,key,409,body)
+                    return 409,body
                 await cur.execute("""
                     SELECT status,customer_lat,customer_lon,allocation_explanation FROM reservations WHERE id=%s FOR UPDATE
                 """,(rid,))
@@ -212,7 +219,9 @@ async def compensate_order_decline(pool, order_id: UUID, payment_ref: str | None
                     await _complete_if_in_progress(cur,key,402,body)
                     return 402,body
                 if state == "CONFIRMED":
-                    return 201,await _get_order_body(cur,order_id)
+                    body=await _get_order_body(cur,order_id)
+                    await _complete_if_in_progress(cur,key,201,body)
+                    return 201,body
                 await cur.execute("SELECT status FROM reservations WHERE id=%s FOR UPDATE",(rid,))
                 reservation=await cur.fetchone()
                 if reservation and reservation[0] == "CHECKOUT_LOCKED":
@@ -240,7 +249,7 @@ async def mark_payment_unknown(pool, order_id: UUID):
                 if state == "PAYMENT_PENDING":
                     await cur.execute("""
                         UPDATE orders SET status='PAYMENT_UNKNOWN',lease_expires_at=NULL,
-                            next_reconcile_at=NOW()+INTERVAL '1 second',updated_at=NOW()
+                            next_reconcile_at=NOW(),updated_at=NOW()
                         WHERE id=%s AND status='PAYMENT_PENDING'
                     """,(order_id,))
                 body=await _get_order_body(cur,order_id)
@@ -289,3 +298,18 @@ async def call_payment_provider(client: httpx.AsyncClient, settings: Settings,
         json={"charge_key":str(order_id),"amount_cents":amount_cents},
         headers=headers,timeout=settings.payment_timeout_seconds,
     )
+
+
+
+
+def crash_after_payment_if_requested(settings: Settings, header_value: str | None) -> None:
+    """Test-only deterministic SIGKILL after payment success is durably recorded."""
+    if settings.enable_test_hooks and (header_value or "").strip().lower() in ("true", "1", "yes"):
+        logger.critical("TEST CHAOS: SIGKILL immediately after PAYMENT_SUCCEEDED commit")
+        for handler in logger.handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        logging.shutdown()
+        os.kill(os.getpid(), signal.SIGKILL)

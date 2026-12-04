@@ -10,7 +10,7 @@ from app.api.checkout import router as checkout_router
 from app.config import get_settings
 from app.db import check_db_health,close_db_pool,open_db_pool
 from app.schemas import HealthResponse
-from app.services.workers import start_expiry_worker,start_payment_reconciler
+from app.services.workers import start_expiry_worker,start_payment_reconciler,start_saga_recovery_worker
 
 settings=get_settings()
 
@@ -21,12 +21,13 @@ async def lifespan(app:FastAPI):
     app.state.payment_client=httpx.AsyncClient(timeout=settings.payment_timeout_seconds)
     expiry_task=start_expiry_worker(pool,settings)
     reconcile_task=start_payment_reconciler(pool,settings,app.state.payment_client)
+    recovery_task=start_saga_recovery_worker(pool,settings)
     try:
         yield
     finally:
-        for task in (expiry_task,reconcile_task):
+        for task in (expiry_task,reconcile_task,recovery_task):
             task.cancel()
-        for task in (expiry_task,reconcile_task):
+        for task in (expiry_task,reconcile_task,recovery_task):
             try: await task
             except asyncio.CancelledError: pass
         await app.state.payment_client.aclose()

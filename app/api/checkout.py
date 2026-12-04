@@ -14,6 +14,7 @@ from app.services.idempotency import (
 from app.services.saga import (
     call_payment_provider, compensate_order_decline, create_pending_order,
     finalize_order_allocation, mark_payment_succeeded, mark_payment_unknown, recover_checkout,
+    crash_after_payment_if_requested,
 )
 
 router=APIRouter(tags=["checkout"])
@@ -26,6 +27,7 @@ async def checkout(
     idempotency_key: str | None = Header(default=None,alias="Idempotency-Key"),
     test_delay_ms: str | None = Header(default=None,alias="X-Test-Delay-Ms"),
     mock_outcome: str | None = Header(default=None,alias="X-Mock-Outcome"),
+    crash_after_payment: str | None = Header(default=None,alias="X-Test-Crash-After-Payment"),
 ):
     try:
         key=require_idempotency_key(idempotency_key)
@@ -36,7 +38,9 @@ async def checkout(
     settings=get_settings()
     request_hash=canonical_request_hash(ENDPOINT,payload.model_dump(mode="json"))
     try:
-        claim=await claim_or_wait(pool,key,ENDPOINT,request_hash)
+        claim=await claim_or_wait(pool,key,ENDPOINT,request_hash,
+                                 settings.idempotency_lease_seconds,
+                                 settings.idempotency_wait_timeout_seconds)
         if claim.action == Action.REPLAY:
             return JSONResponse(status_code=claim.response_status,content=claim.response_body)
         if settings.enable_test_hooks and test_delay_ms is not None:
@@ -74,6 +78,7 @@ async def checkout(
         payment=response.json()
         if payment.get("status") == "SUCCEEDED":
             await mark_payment_succeeded(pool,order_id,payment.get("payment_ref"),settings.saga_lease_seconds)
+            crash_after_payment_if_requested(settings, crash_after_payment)
             code,body=await finalize_order_allocation(pool,order_id)
             return JSONResponse(status_code=code,content=body)
         if payment.get("status") == "DECLINED":

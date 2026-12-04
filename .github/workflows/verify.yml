@@ -11,7 +11,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,6 +61,34 @@ jobs:
 
       - name: Evaluate split-shipment optimizer
         run: docker compose exec -T api-1 python -m harness.eval_allocation --orders 250 --seed 42
+
+      - name: Install host-side chaos harness dependencies
+        run: python -m pip install httpx "psycopg[binary]" pydantic pydantic-settings
+
+      - name: Live SIGKILL mid-saga worked example
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/inventory
+        run: |
+          python -m harness.crash_demo --api1-url http://localhost:8002 --database-url "$DATABASE_URL" --payment-url http://localhost:8001 --settle-timeout 45
+          docker compose up -d api-1
+          deadline=$((SECONDS + 45))
+          until [ "$SECONDS" -ge "$deadline" ]; do
+            if curl -fsS http://localhost:8002/health >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "api-1 did not recover after the explicit crash demonstration"
+          docker compose ps
+          exit 1
+
+      - name: Full 5,000-checkout replay and kill-9 chaos DoD
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/inventory
+        run: |
+          python -m harness.load_and_chaos --base-url http://localhost:8000 --database-url "$DATABASE_URL" --payment-url http://localhost:8001 --total-checkouts 5000 --concurrency 80 --replays 500 --kill-after 1500 --kill-cmd "docker compose kill -s KILL api-1" --settle-timeout 120 --seed 42
+          running="$(docker compose ps --status running --services)"
+          ! grep -qx 'api-1' <<< "$running"
+          grep -qx 'api-2' <<< "$running"
+          python -m harness.check_invariants --database-url "$DATABASE_URL" --require-zero-reserved
 
       - name: Container diagnostics on failure
         if: failure()

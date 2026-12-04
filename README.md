@@ -87,22 +87,23 @@ The hot-SKU benchmark resets its fixture for each shard count, warms the API and
 
 ## Measured results
 
-Verified in the Phase 7 cloud run:
+**Phase 7 baseline verification** (GitHub Actions Run `47378785539`):
 
-- **Integration tests:** 27/27 passed.
-- **Allocation benchmark:** 250 orders; naive greedy split-shipment rate 100.00% and 4.552 average shipments/order; Branch-and-Bound split-shipment rate 0.00% and 1.000 average shipments/order.
-- **Crash/chaos:** 5,000 checkout requests; 500/500 exact idempotency replays; two transient connection drops in the deliberate replica-kill window; zero unexpected errors; 592 orders before and after replay; 1,200 sold, 0 reserved, 1,995 available; all six invariants passed.
+- 27/27 integration tests passed.
+- Live mid-saga SIGKILL recovery passed.
+- 5,000 checkout attempts, 500/500 exact idempotency replays, zero unexpected errors, zero leaked reservations, and all six invariants passed.
 
-**Phase 8 — final green run #14 (GitHub Actions Run `47380568469`):**
+**Phase 8.1 latest verification attempt** (GitHub Actions Run `47386684469`, commit `7f71113514fbcea535a0d28002530ae541b924c0`):
 
-- **Hot-SKU test:** 400/400 HTTP 201 reservations for each configuration; both audits reported 0 conservation violations, reserved=400, sold=0.
-  - 1 shard: 109.18 req/s; p50 186.76 ms; p95 903.00 ms; p99 1,419.99 ms; elapsed 3.664 s.
-  - 8 shards: 112.10 req/s; p50 208.44 ms; p95 725.65 ms; p99 1,073.46 ms; elapsed 3.568 s.
-  - 8-shard throughput: **1.027x / +2.7%**. Tail latency improved (p95 by 177.35 ms and p99 by 346.53 ms), while p50 was 21.68 ms higher. This is a measured single-run result on one PostgreSQL host, not a claim of 8x throughput; database/API overhead dominates this 400-request workload.
-- **Final 5,000-checkout chaos run:** 4,891 application responses plus 109 expected transient kill-window disconnects; 0 unexpected errors. Responses: 508 HTTP 201, 28 HTTP 202, 51 HTTP 402, and 4,304 HTTP 409. The harness killed api-1 after 1,500 completions; api-2 stayed alive. Load elapsed 64.96 s.
-- **Replay/recovery:** 500/500 exact replays; order count stayed 587 before/after replay; recovery settled in 0.01 s. Final inventory: 1,200 sold, 0 reserved, 1,995 available (3,195 initial physical units); all 6 invariants passed.
-- **Live SIGKILL demonstration:** api-1 was killed after payment success; api-2 recovered the order to CONFIRMED, reservation COMMITTED, and idempotency COMPLETED (201).
-- **Fresh-unzip package:** 42 files, 60,610 bytes; one top-level folder; no `.git/`, `.github/`, caches, venv, bytecode, or nested zip files. Clean extraction rebuilt the stack, seeded it, passed 7 targeted tests, and passed all applicable inventory/ledger invariants. The verified artifact was uploaded successfully.
+- **Integration tests:** 30/30 passed in 18.33 seconds.
+- **Allocation benchmark:** 250 orders; naive greedy split-shipment rate 100.00% and 4.552 average shipments/order; Branch-and-Bound split-shipment rate 0.00% and 1.000 average shipments/order; 100% proven optimal.
+- **Hot-SKU benchmark:** three alternating paired rounds, 400 requests per round, concurrency 48. Each configuration returned 1,200/1,200 HTTP 201 responses and passed its six applicable inventory checks with zero conservation violations.
+  - 1 shard: aggregate 197.38 req/s; median p50/p95/p99 = 179.94 / 724.26 / 960.43 ms.
+  - 8 shards: aggregate 148.07 req/s; median p50/p95/p99 = 214.45 / 902.34 / 1,513.37 ms.
+  - 8-shard speedup: **0.750x (-25.0%)**. The required strict `throughput_8_shards > throughput_1_shard` gate therefore **failed**.
+- The full chaos, fresh-unzip, and artifact-upload stages were skipped after the strict benchmark failure. Do not treat the earlier Phase 8 Run #14 archive as matching the current `main` HEAD.
+
+The first Phase 8 single-sample run (#14) measured a +2.7% 8-shard gain, but the later paired runs did not reproduce it. The result is intentionally reported as unresolved rather than presenting a noisy one-off gain as a performance claim. The current submission is **not yet Phase 8 approved**, and no final verified archive has been produced for the latest `main` commit.
 
 ## Known limits
 

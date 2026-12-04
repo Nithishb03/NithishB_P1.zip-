@@ -27,6 +27,8 @@ def seed_sku(db,sku_id:str,node_id:str,initial_qty:int,safety_stock:int,shards:i
             (sku_id,node_id,shard_id,initial_sellable,available,reserved,sold)
             VALUES (%s,%s,%s,%s,%s,0,0)""",
             [(sku_id,node_id,i,q+(i<r),q+(i<r)) for i in range(shards)])
+    # The API runs in a different process/connection and must see these fixtures now.
+    db.commit()
 
 def unique_key(prefix:str)->str:
     return f"{prefix}-{uuid4()}"

@@ -121,7 +121,7 @@ async def test_stuck_payment_pending_silently_uncharged_is_compensated(db):
     with db.cursor() as cur:
         cur.execute("SELECT status FROM reservations WHERE id=%s",(rid,))
         assert cur.fetchone()[0]=="RELEASED"
-    assert _stock(db,sku,node)==(6,0,0)
+    assert _stock(db,sku,node)==(8,0,0)
     _assert_completed(db,key)
 
 

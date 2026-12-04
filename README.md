@@ -72,6 +72,8 @@ The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTE
 
 The internal payment service exposes `GET /health`, `POST /charges`, `GET /charges/{charge_key}`, and `POST /admin/reset`. Deterministic outcomes use `X-Mock-Outcome`: `succeed`, `decline`, `timeout_charged`, or `timeout_uncharged`.
 
+CI also runs `python -m compileall -q app harness tests` before building the runtime stack.
+
 ## Phase boundary
 
 Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Checkout orchestration, full idempotency replay, and the optimized Branch-and-Bound allocator remain future work.

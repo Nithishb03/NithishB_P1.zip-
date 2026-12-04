@@ -16,6 +16,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Python syntax check
+        run: python -m compileall -q app harness tests
+
       - name: Boot complete stack
         run: docker compose up --build -d
 

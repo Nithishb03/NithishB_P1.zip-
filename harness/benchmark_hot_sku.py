@@ -125,18 +125,41 @@ async def run_config(args, shards: int) -> dict:
 
 
 async def run(args) -> int:
-    low = await run_config(args, args.shards_low)
-    high = await run_config(args, args.shards_high)
+    samples = {args.shards_low: [], args.shards_high: []}
+    wall_started = time.perf_counter()
+    # Alternate which configuration runs first to reduce systematic runner/order bias.
+    for round_index in range(args.rounds):
+        order = ((args.shards_low, args.shards_high) if round_index % 2 == 0
+                 else (args.shards_high, args.shards_low))
+        for shards in order:
+            print(f"\\nPaired measurement round {round_index + 1}/{args.rounds}")
+            samples[shards].append(await run_config(args, shards))
+
+    summaries = {}
+    for shards, values in samples.items():
+        elapsed = sum(item["seconds"] for item in values)
+        summaries[shards] = {
+            "seconds": elapsed,
+            "throughput": args.requests * len(values) / elapsed,
+            "p50": statistics.median(item["p50"] for item in values),
+            "p95": statistics.median(item["p95"] for item in values),
+            "p99": statistics.median(item["p99"] for item in values),
+            "http201": sum(item["http201"] for item in values),
+        }
+    low, high = summaries[args.shards_low], summaries[args.shards_high]
     speedup = high["throughput"] / low["throughput"]
     gain = (speedup - 1) * 100
-    print("\nHOT-SKU COMPARISON")
+    print(f"\\nHOT-SKU COMPARISON ({args.rounds} paired rounds; aggregate throughput, median latency)")
     print(f"{'Metric':<26}{f'{args.shards_low} shard':>16}{f'{args.shards_high} shards':>18}{'Delta':>14}")
     print("-" * 74)
+    print(f"{'Total measured seconds':<26}{low['seconds']:>16.3f}{high['seconds']:>18.3f}{(high['seconds']-low['seconds']):>14.3f}")
+    print(f"{'HTTP 201 count':<26}{low['http201']:>16}{high['http201']:>18}{(high['http201']-low['http201']):>14}")
     print(f"{'Throughput (req/s)':<26}{low['throughput']:>16.2f}{high['throughput']:>18.2f}{(high['throughput']-low['throughput']):>14.2f}")
     print(f"{'Latency p50 (ms)':<26}{low['p50']:>16.2f}{high['p50']:>18.2f}{(high['p50']-low['p50']):>14.2f}")
     print(f"{'Latency p95 (ms)':<26}{low['p95']:>16.2f}{high['p95']:>18.2f}{(high['p95']-low['p95']):>14.2f}")
     print(f"{'Latency p99 (ms)':<26}{low['p99']:>16.2f}{high['p99']:>18.2f}{(high['p99']-low['p99']):>14.2f}")
     print(f"Throughput speedup: {speedup:.3f}x ({gain:+.1f}% gain)")
+    print(f"Total benchmark wall time: {time.perf_counter()-wall_started:.2f}s")
     passed = high["throughput"] > low["throughput"]
     print("HARD PASS GATE:", "PASS" if passed else "FAIL")
     return 0 if passed else 1
@@ -151,9 +174,10 @@ def main() -> None:
     parser.add_argument("--shards-low", type=int, default=1)
     parser.add_argument("--shards-high", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
-    if min(args.requests, args.concurrency, args.shards_low, args.shards_high) < 1:
-        parser.error("requests, concurrency, and shard counts must be positive")
+    if min(args.requests, args.concurrency, args.shards_low, args.shards_high, args.rounds) < 1:
+        parser.error("requests, concurrency, shard counts, and rounds must be positive")
     if args.shards_low == args.shards_high:
         parser.error("low and high shard counts must differ")
     raise SystemExit(asyncio.run(run(args)))

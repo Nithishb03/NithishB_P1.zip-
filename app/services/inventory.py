@@ -6,13 +6,8 @@ from uuid import UUID, uuid4
 from fastapi.encoders import jsonable_encoder
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
-from app.services.allocator import plan_allocation
+from app.services.allocator import OutOfStockError, plan_allocation
 from app.services.idempotency import complete_in_cur
-
-class OutOfStockError(Exception):
-    def __init__(self, sku_id: str, qty: int, preferred_node_id: str | None = None):
-        self.sku_id, self.qty, self.preferred_node_id = sku_id, qty, preferred_node_id
-        super().__init__(f"Insufficient sellable stock for {sku_id}")
 
 class _ReplanRequired(Exception):
     def __init__(self, failed: dict[str, set[str]]):

@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /srv
-RUN pip install --no-cache-dir "fastapi>=0.115.0,<1.0.0" "uvicorn[standard]>=0.32.0,<1.0.0"
+RUN pip install --no-cache-dir "fastapi==0.115.14" "uvicorn[standard]==0.34.0"
 
 COPY server.py ./server.py
 

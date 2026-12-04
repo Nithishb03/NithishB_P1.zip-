@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import random
 import statistics
 import time
 import uuid
@@ -12,6 +11,7 @@ import uuid
 import httpx
 import psycopg
 
+from harness.seed_data import seed_database
 from app.config import get_settings
 from harness.check_invariants import check_invariants
 
@@ -20,33 +20,23 @@ WARM_SKU = "SKU-HOT-WARMUP"
 
 
 def reset_and_seed(database_url: str, shards: int, requests: int, seed: int) -> None:
-    """Create an isolated, identical one-node fixture for each shard-count sample."""
+    """Reset a fixed baseline topology; vary only the hot SKU's shard count."""
     os.environ["DATABASE_URL"] = database_url
     get_settings.cache_clear()
-    rng = random.Random(seed)
+    # Keep the other 50 SKUs / 205 nodes / 2,750 baseline shard rows identical
+    # in both samples. Only SKU-HOT-BENCH at W1 changes between K=1 and K=8.
+    seed_database(reset=True, warehouse_shards=8, store_shards=1, seed=seed)
     with psycopg.connect(database_url) as conn, conn.cursor() as cur:
-        cur.execute("""
-            TRUNCATE TABLE
-                order_allocations, reservation_items, orders, reservations,
-                idempotency_keys, inventory_shards, inventory_nodes, nodes
-            RESTART IDENTITY CASCADE
-        """)
-        cur.execute(
-            "INSERT INTO nodes(node_id,node_type,lat,lon) VALUES ('W1','WAREHOUSE',37.0,-122.0)"
-        )
-        for sku, initial, shard_count in (
-            (HOT_SKU, requests + 200, shards),
-            (WARM_SKU, 40, 1),
-        ):
+        for sku, initial in ((HOT_SKU, requests + 200), (WARM_SKU, 40)):
             cur.execute(
                 "INSERT INTO inventory_nodes(sku_id,node_id,initial_qty,safety_stock) VALUES (%s,'W1',%s,0)",
                 (sku, initial),
             )
+            shard_count = shards if sku == HOT_SKU else 1
             quotient, remainder = divmod(initial, shard_count)
-            extra_shards = set(rng.sample(range(shard_count), remainder))
             rows = []
             for shard_id in range(shard_count):
-                qty = quotient + (1 if shard_id in extra_shards else 0)
+                qty = quotient + (1 if shard_id < remainder else 0)
                 rows.append((sku, "W1", shard_id, qty, qty, 0, 0))
             cur.executemany(
                 """INSERT INTO inventory_shards

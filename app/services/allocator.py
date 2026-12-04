@@ -319,7 +319,7 @@ def _explanation(demand, candidates, lines, chosen_ids, total_dist, dominated, e
 async def plan_allocation(conn: Any, items: list[Any], customer_lat: float | None,
                           customer_lon: float | None,
                           excluded_nodes: dict[str, set[str]] | None = None) -> dict[str, Any]:
-    """Read candidates; fully pinned orders use only their requested SKU/node pairs."""
+    """Read candidates; fully pinned orders use a narrow, unaggregated shard scan."""
     demand: dict[str, int] = {}
     pinned: dict[str, str] = {}
     for item in items:
@@ -331,6 +331,7 @@ async def plan_allocation(conn: Any, items: list[Any], customer_lat: float | Non
             pinned[sku] = preferred
     excluded_nodes = excluded_nodes or {}
     fully_pinned = len(pinned) == len(demand)
+    grouped: dict[str, dict[str, Any]] = {}
     async with conn.cursor() as cur:
         if fully_pinned:
             pairs = sorted((sku, node) for sku, node in pinned.items())
@@ -338,13 +339,21 @@ async def plan_allocation(conn: Any, items: list[Any], customer_lat: float | Non
             params = [value for pair in pairs for value in pair]
             await cur.execute(f"""
                 SELECT inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,
-                       inv.safety_stock,COALESCE(SUM(sh.available),0)::INTEGER,
-                       COALESCE(array_agg(sh.shard_id) FILTER (WHERE sh.available>0), ARRAY[]::INTEGER[])
+                       inv.safety_stock,sh.shard_id,sh.available
                 FROM inventory_nodes inv JOIN nodes n ON n.node_id=inv.node_id
                 LEFT JOIN inventory_shards sh ON sh.sku_id=inv.sku_id AND sh.node_id=inv.node_id
                 WHERE {predicate}
-                GROUP BY inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,inv.safety_stock
             """, params)
+            rows = await cur.fetchall()
+            for node,typ,lat,lon,sku,initial,safety,shard_id,available in rows:
+                rec=grouped.setdefault(node,{"node_type":typ,"lat":lat,"lon":lon,
+                    "sellable":{},"initial":{},"safety":{},"shards":{}})
+                rec["sellable"].setdefault(sku,0)
+                rec["initial"][sku]=int(initial)
+                rec["safety"][sku]=int(safety)
+                if shard_id is not None and int(available)>0:
+                    rec["sellable"][sku]+=int(available)
+                    rec["shards"].setdefault(sku,[]).append(int(shard_id))
         else:
             await cur.execute("""
                 SELECT inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,
@@ -355,15 +364,14 @@ async def plan_allocation(conn: Any, items: list[Any], customer_lat: float | Non
                 WHERE inv.sku_id=ANY(%s)
                 GROUP BY inv.node_id,n.node_type,n.lat,n.lon,inv.sku_id,inv.initial_qty,inv.safety_stock
             """, (list(demand),))
-        rows=await cur.fetchall()
-    grouped={}
-    for node,typ,lat,lon,sku,initial,safety,available,shard_ids in rows:
-        rec=grouped.setdefault(node,{"node_type":typ,"lat":lat,"lon":lon,"sellable":{},
-                                     "initial":{},"safety":{},"shards":{}})
-        rec["sellable"][sku]=int(available)
-        rec["initial"][sku]=int(initial)
-        rec["safety"][sku]=int(safety)
-        rec["shards"][sku]=list(shard_ids or [])
+            rows = await cur.fetchall()
+            for node,typ,lat,lon,sku,initial,safety,available,shard_ids in rows:
+                rec=grouped.setdefault(node,{"node_type":typ,"lat":lat,"lon":lon,
+                    "sellable":{},"initial":{},"safety":{},"shards":{}})
+                rec["sellable"][sku]=int(available)
+                rec["initial"][sku]=int(initial)
+                rec["safety"][sku]=int(safety)
+                rec["shards"][sku]=list(shard_ids or [])
     candidates=[]
     for node,rec in grouped.items():
         dist=haversine_km(customer_lat,customer_lon,rec["lat"],rec["lon"]) if customer_lat is not None else 0.0

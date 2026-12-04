@@ -14,12 +14,27 @@ class _ReplanRequired(Exception):
         self.failed = failed
 
 async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, qty: int):
+    # Fast path: do not wait behind a busy shard. A successful lock isolates
+    # this reservation to one counter row.
     await cur.execute("""
         SELECT shard_id, available FROM inventory_shards
         WHERE sku_id=%s AND node_id=%s AND available >= %s
         ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED
     """, (sku, node, qty))
     row = await cur.fetchone()
+
+    if row is None:
+        # A skipped row is not evidence of insufficient stock: every eligible
+        # shard may simply be busy. Wait for ONE eligible shard before treating
+        # the request as fragmented. This preserves the K-shard concurrency
+        # benefit instead of taking all K locks for ordinary qty=1 traffic.
+        await cur.execute("""
+            SELECT shard_id, available FROM inventory_shards
+            WHERE sku_id=%s AND node_id=%s AND available >= %s
+            ORDER BY random() LIMIT 1 FOR UPDATE
+        """, (sku, node, qty))
+        row = await cur.fetchone()
+
     if row:
         shard = row[0]
         await cur.execute("""
@@ -32,6 +47,8 @@ async def _take_from_node(cur: Any, reservation_id: UUID, sku: str, node: str, q
         """, (reservation_id, sku, node, shard, qty))
         return [{"sku_id":sku,"node_id":node,"shard_id":shard,"qty":qty}]
 
+    # Tail path only: no individual shard can satisfy qty. Lock every
+    # non-empty shard in canonical order and consolidate fragmented stock.
     await cur.execute("""
         SELECT shard_id, available FROM inventory_shards
         WHERE sku_id=%s AND node_id=%s AND available>0
@@ -76,7 +93,8 @@ async def reserve_items(conn: AsyncConnection, items: list[Any], customer_lat: f
                     expires_at = (await cur.fetchone())[0]
                     plan = await plan_allocation(conn, ordered, customer_lat, customer_lon, excluded)
                     allocations = []
-                    for line in plan["lines"]:
+                    # Acquire node/shard locks in a stable SKU then node order.
+                    for line in sorted(plan["lines"], key=lambda x:(x.sku_id,x.node_id)):
                         taken = await _take_from_node(cur,reservation_id,line.sku_id,
                                                       line.node_id,line.qty)
                         if taken is None:

@@ -1,10 +1,10 @@
 # Omnichannel Inventory Reservation and Allocation
 
-A distributed inventory reservation and order-allocation service built around FastAPI and PostgreSQL. PostgreSQL is the source of truth for stock counters, reservations, idempotency records, and checkout saga state.
+A multi-replica inventory reservation and checkout service built with FastAPI, PostgreSQL 17, Nginx, and a payment simulator. PostgreSQL is the durable source of truth for stock, reservations, idempotency, orders, and saga progress. See [DESIGN.md](DESIGN.md) for the architecture and four hard cores.
 
-## Architecture and boot
+## Quick start
 
-See [DESIGN.md](DESIGN.md) for the architecture, invariants, data model, failure handling, and scope cuts. The Compose stack contains PostgreSQL 17, payment-mock, two FastAPI replicas, and Nginx.
+Requirements: Docker Engine and the Compose plugin.
 
 ```bash
 docker compose up --build -d
@@ -12,138 +12,106 @@ docker compose ps
 curl -i http://localhost:8000/health
 ```
 
-Nginx listens on port 8000. The `X-Replica-Id` response header identifies the selected API replica.
+Check both replicas directly and through Nginx:
 
-## Seed deterministic inventory
+```bash
+curl -i http://localhost:8002/health                 # api-1
+for i in $(seq 1 10); do
+  curl -sSI http://localhost:8000/health | grep -i '^X-Replica-Id:'
+done
+```
+
+Seed deterministic inventory (5 warehouses, 200 stores, 50 SKUs):
 
 ```bash
 docker compose exec api-1 python -m harness.seed_data --reset --warehouse-shards 8 --store-shards 1 --seed 42
 ```
 
-The fixture creates 5 warehouses, 200 stores, 50 SKUs, and exactly 1,200 sellable units. The seeder verifies the aggregate shard invariant.
+Nginx is on port 8000, payment-mock on 8001, direct api-1 on 8002, and PostgreSQL on 5432. The Compose file enables test hooks for the assessment harness; set `ENABLE_TEST_HOOKS=false` in any non-test deployment.
 
-## Reservation and inventory endpoints
+## API reference
 
-All routes are served through `http://localhost:8000`.
+All API routes are served through `http://localhost:8000`.
 
-### Create reservation
+| Method and path | Purpose | Success / relevant statuses |
+|---|---|---|
+| `POST /reservations` | Create an expiring reservation; optional `preferred_node_id` pins a line | `201`, `400` missing key, `409` out of stock / idempotency conflict |
+| `GET /reservations/{id}` | Read reservation and shard-level items | `200`, `404` |
+| `POST /checkout` | Checkout an existing reservation or reserve supplied items directly | `201` confirmed, `202` payment unknown, `402` declined, `409` conflict |
+| `GET /orders/{id}` | Read order/payment/saga status and allocations | `200`, `404` |
+| `GET /orders/{id}/allocation-explanation` | Read persisted Level 3 allocation explanation | `200`, `404` |
+| `GET /inventory/{sku_id}` | Read aggregate stock counters; optional node path filters one node | `200` |
+| `GET /health` | API and PostgreSQL health plus replica ID | `200`, `503` |
 
-`POST /reservations` requires a non-blank `Idempotency-Key` header. The PostgreSQL-backed idempotency engine fingerprints the endpoint and canonical JSON request body, then atomically claims the key across both API replicas. The original HTTP status and JSON response are stored and replayed for duplicate requests. Reusing a key with a different endpoint or payload returns `409 IDEMPOTENCY_KEY_REUSE_MISMATCH`. A duplicate arriving while the first request is running waits for completion and replays the result; if the bounded wait expires it receives `409 IDEMPOTENCY_IN_PROGRESS` with `Retry-After: 1`. Missing keys return `400 MISSING_IDEMPOTENCY_KEY`. Terminal business failures such as `409 OUT_OF_STOCK` are also cached and replayed. Expired in-progress leases can be taken over after a replica crash; the reservation table is checked first to avoid executing a domain mutation twice.
+**Idempotency:** `POST /reservations` and `POST /checkout` require a non-empty `Idempotency-Key` header. Same key + same endpoint/body replays the original status and body. A key reused for a different request, or a retry while the original is still in progress, returns `409`. Checkout returns `202 Accepted` for ambiguous payment and retains the stock hold until reconciliation; it does not treat a timeout as success or decline.
+
+Example reservation:
 
 ```bash
 curl -i -X POST http://localhost:8000/reservations \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: cart-001' \
-  -d '{
-    "items": [{"sku_id": "SKU-001", "qty": 1}],
-    "customer_lat": 37.7749,
-    "customer_lon": -122.4194,
-    "ttl_seconds": 120
-  }'
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: cart-001' \
+  -d '{"items":[{"sku_id":"SKU-001","qty":1}],"ttl_seconds":120}'
 ```
 
-Request fields:
-- `items`: one or more SKU lines with positive `qty`; optional `preferred_node_id` pins a line to that node.
-- `customer_lat` and `customer_lon`: optional coordinate pair used for Haversine distance ranking.
-- `ttl_seconds`: optional lifetime from 1 to 300 seconds; defaults to 300.
+## Verification and harness commands
 
-Returns `201` with reservation ID, `ACTIVE` status, expiry timestamp, and shard-level allocation rows. Insufficient sellable stock returns `409` with `OUT_OF_STOCK`; a missing idempotency key returns `400`.
-
-### Read reservation
-- `GET /reservations/{reservation_id}` returns reservation metadata and reserved shard lines, or `404` if missing.
-
-### Read inventory
-- `GET /inventory/{sku_id}` summarizes stock across all nodes.
-- `GET /inventory/{sku_id}/{node_id}` returns one node's stock breakdown.
-
-The summary includes `initial_qty`, `safety_stock`, `sellable_available`, `available_total`, `reserved`, and `sold`. Safety stock is excluded from reservable stock.
-
-## Background auto-expiry
-
-Both API replicas run the expiry sweeper. It claims due `ACTIVE` reservations with `FOR UPDATE SKIP LOCKED`, restores the associated shard counters in canonical order, and marks reservations `EXPIRED`. It never expires `CHECKOUT_LOCKED`, `COMMITTED`, or already terminal reservations.
-
-The default poll interval is 1 second and can be changed with `EXPIRY_SWEEP_INTERVAL_SECONDS`. Both replicas also run a saga recovery worker every 2 seconds. It claims expired `PAYMENT_PENDING`, `PAYMENT_SUCCEEDED`, and `ALLOCATING` leases with `FOR UPDATE SKIP LOCKED`, commits the lease bump, and then marks pending payments unknown or idempotently finalizes successful payments. The default saga lease is 10 seconds.
-
-## Checkout saga and payment reconciliation
-
-Checkout accepts exactly one of two request modes and requires an `Idempotency-Key`:
-
-- Existing reservation: `{"reservation_id":"<uuid>","amount_cents":5000}`
-- Direct checkout: `{"items":[{"sku_id":"SKU-001","qty":1}],"customer_lat":37.7749,"customer_lon":-122.4194,"amount_cents":1000}`
-
-`amount_cents` defaults to 1000. Direct checkout reserves and locks inventory in the same transaction that creates the pending order. Existing reservations are locked and validated before an order is created.
+Run from the repository root. The harness commands below expect the Compose stack to be running and seeded where applicable.
 
 ```bash
-curl -i -X POST http://localhost:8000/checkout \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: checkout-001' \
-  -H 'X-Mock-Outcome: succeed' \
-  -d '{"reservation_id":"<reservation-uuid>","amount_cents":5000}'
+# Full integration suite
+docker compose exec api-1 pytest -v tests/
 
-curl -i http://localhost:8000/orders/<order-uuid>
+# 250-order split-shipment optimizer benchmark
+docker compose exec api-1 python -m harness.eval_allocation --orders 250 --seed 42
+
+# Level 3 hot-SKU sharding comparison (both replicas must be alive)
+docker compose exec api-1 python -m harness.benchmark_hot_sku \
+  --base-url http://nginx \
+  --database-url postgresql://postgres:postgres@postgres:5432/inventory \
+  --requests 400 --concurrency 32 --shards-low 1 --shards-high 8
+
+# Standalone six-invariant verifier (sixth check is a skip unless flag supplied)
+docker compose exec api-1 python -m harness.check_invariants
+docker compose exec api-1 python -m harness.check_invariants --require-zero-reserved
+
+# 5,000 checkouts + 500 exact replays + live api-1 kill -9
+python -m pip install httpx "psycopg[binary]" pydantic pydantic-settings
+python -m harness.load_and_chaos --base-url http://localhost:8000 \
+  --database-url postgresql://postgres:postgres@localhost:5432/inventory \
+  --payment-url http://localhost:8001 --total-checkouts 5000 \
+  --concurrency 80 --replays 500 --kill-after 1500 \
+  --kill-cmd "docker compose kill -s KILL api-1" --settle-timeout 120 --seed 42
 ```
 
-Checkout status codes:
+The hot-SKU benchmark resets its fixture for each shard count, warms the API and connection pools with 20 discarded requests, then measures identical `qty=1` reservations for `SKU-HOT-BENCH` pinned to `W1`. It reports wall time, throughput, p50/p95/p99 latency, and requires all requests to return 201 with exactly the expected reserved quantity and no conservation violations.
 
-- `201 Created`: payment succeeded and inventory was committed to sold stock.
-- `202 Accepted`: payment outcome is unknown; inventory remains locked while both API replicas' reconciler workers query the provider.
-- `402 Payment Required`: payment declined; compensation releases the locked reservation back to available stock.
-- `409 Conflict`: out of stock, expired/inactive reservation, idempotency mismatch, or a still-running duplicate request.
-- `404 Not Found`: referenced reservation or order does not exist.
-- `400 Bad Request`: missing idempotency key; malformed mode combinations are rejected with `422`.
+## Measured results
 
-`GET /orders/{order_id}` returns order and reservation IDs, current saga status, payment reference, committed allocations (SKU, node, quantity, and Haversine distance), and timestamps. `GET /orders/{order_id}/allocation-explanation` returns the Level 3 solver explanation, selected nodes, skipped closer nodes, baseline comparison, and bounded-search statistics.
+Verified in the Phase 7 cloud run:
 
-The checkout saga commits its initial order/reservation transition before contacting payment-mock. No PostgreSQL transaction or row lock is held during payment HTTP I/O. Unknown outcomes are reconciled using short claim-and-bump transactions with `FOR UPDATE SKIP LOCKED`; the provider call happens after the claim transaction commits. Both replicas run this reconciler and the expiry sweeper.
+- **Integration tests:** 27/27 passed.
+- **Allocation benchmark:** 250 orders; naive greedy split-shipment rate 100.00% and 4.552 average shipments/order; Branch-and-Bound split-shipment rate 0.00% and 1.000 average shipments/order.
+- **Crash/chaos:** 5,000 checkout requests; 500/500 exact idempotency replays; two transient connection drops in the deliberate replica-kill window; zero unexpected errors; 592 orders before and after replay; 1,200 sold, 0 reserved, 1,995 available; all six invariants passed.
 
-The deterministic payment test outcomes are forwarded only when `ENABLE_TEST_HOOKS=true`: `succeed`, `decline`, `timeout_charged`, and `timeout_uncharged`. The test-only `X-Test-Crash-After-Payment: true` header sends SIGKILL immediately after the durable `PAYMENT_SUCCEEDED` transition and before allocation starts.
+**Phase 8 hot-SKU result:** populated by the final green GitHub Actions run. The CI log records the exact 1-shard and 8-shard throughput and latency measurements; no unmeasured gain is claimed here.
 
-## Allocation solver benchmark\n\nThe allocator uses a bounded Branch-and-Bound set-cover search. Its lexicographic objective minimizes unique shipment nodes first, then total node distance. The solver explanation is persisted with each reservation and copied onto the order at checkout. Run the deterministic omnichannel split-shipment benchmark with:\n\n```bash\npython -m harness.eval_allocation --orders 250 --seed 42\n```\n\nCI runs the same benchmark after the integration suite.\n\n## GitHub Actions cloud verification
+## Known limits
 
-`.github/workflows/verify.yml` runs on pushes to `main` and supports manual `workflow_dispatch`. It builds and starts the full Compose stack, waits up to 45 seconds for health, reruns the schema migration to verify idempotency, checks that Nginx reaches both API replicas, reseeds the 1,200-unit fixture, and runs integration tests against the live Nginx service. Container logs are emitted on failure and Compose is always torn down with its volume.
+- **Single-node PostgreSQL ceiling:** the current Compose deployment has one PostgreSQL primary and no HA failover/read scaling.
+- **Distance approximation:** allocation uses Haversine straight-line distance, not road routing, live traffic, or carrier cost.
+- **Test hooks:** Compose enables `ENABLE_TEST_HOOKS` for crash/latency test scenarios; production must set it to false.
+- **Payment mock:** payment outcomes live in process memory and are lost if the mock restarts.
+- **Solver budget:** on unusually large or adversarial candidate graphs, the 20 ms / 2,000-node cap can return the best feasible incumbent without proving global optimality.
+- Authentication/RBAC, tenant isolation, production gateway webhooks, and a customer UI are not included.
 
-## Mock payment
+## What I would do next with another week
 
-The internal payment service exposes `GET /health`, `POST /charges`, `GET /charges/{charge_key}`, and `POST /admin/reset`. Deterministic outcomes use `X-Mock-Outcome`: `succeed`, `decline`, `timeout_charged`, or `timeout_uncharged`.
+1. Add a transactional outbox and Kafka-compatible event stream for reliable downstream WMS, order, and analytics consumers.
+2. Introduce PostgreSQL read replicas for catalog and inventory-summary reads, with explicit read-after-write consistency rules.
+3. Add OpenTelemetry distributed traces, Prometheus metrics, and dashboards for lock waits, pool saturation, reservation latency, saga age, and reconciliation lag.
+4. Implement dynamic hot-SKU detection and online shard-count migration with safe backfill and cutover.
+5. Add PostgreSQL streaming replication and Patroni-managed failover, then test recovery objectives under primary loss.
 
-CI also runs `python -m compileall -q app harness tests` before building the runtime stack. The integration suite includes sequential replay, cross-replica in-flight replay, duplicate bursts, key/payload mismatch, terminal error replay, and expired-lease crash recovery.
+## Submission package
 
-## Phase boundary
-
-Phase 3 implements reservations, sharded inventory mutation, stock summaries, and auto-expiry. Phase 4 adds cross-replica idempotency. Phase 5 adds the checkout saga, payment-decline compensation, and PAYMENT_UNKNOWN reconciliation. Phase 6 adds the bounded Branch-and-Bound allocator and Level 3 explanation API. Phase 7 adds expired-lease saga recovery, the standalone invariant checker, deterministic SIGKILL testing, and the full load/replay/chaos harness.
-
-## Stop
-
-```bash
-docker compose down
-# Destructive: also removes the database volume
-docker compose down -v
-```
-
-
-## Phase 7 crash recovery and chaos verification
-
-The Postgres and payment-mock services publish host ports `5432` and `8001`. API replica `api-1` is published on host port `8002` for the deterministic crash demonstration. The API replicas intentionally have no automatic restart policy: after `docker compose kill -s KILL api-1`, Nginx routes traffic to `api-2` and the surviving workers recover orphaned saga leases.
-
-Run the standalone invariant checker:
-
-```bash
-python -m harness.check_invariants
-python -m harness.check_invariants --require-zero-reserved
-```
-
-Run the real mid-saga SIGKILL demonstration against `api-1`:
-
-```bash
-python -m harness.crash_demo --api1-url http://localhost:8002 --database-url postgresql://postgres:postgres@localhost:5432/inventory --payment-url http://localhost:8001
-```
-
-Run the complete 5,000-checkout load, 500 exact idempotency replays, and live replica-kill exercise:
-
-```bash
-python -m harness.load_and_chaos --base-url http://localhost:8000 --database-url postgresql://postgres:postgres@localhost:5432/inventory --payment-url http://localhost:8001 --total-checkouts 5000 --concurrency 80 --replays 500 --kill-after 1500 --kill-cmd "docker compose kill -s KILL api-1" --settle-timeout 120 --seed 42
-```
-
-The chaos harness resets the deterministic 1,200-sellable-unit seed and payment mock, verifies inventory/ledger invariants, records application outcomes, kills `api-1` once the completion threshold is crossed, replays 500 sampled keys through Nginx, waits for reserved stock and in-flight sagas to drain, and requires a zero-reserved invariant pass. It tolerates transient transport failures around the kill event and reports them separately.
-
-GitHub Actions runs unit and live crash-recovery tests, the allocation benchmark, the direct `api-1` SIGKILL demonstration, and the full host-side 5,000-checkout chaos harness. API replicas have no auto-restart policy so the run can verify that `api-2` alone survives and recovers work.
+GitHub Actions creates a clean `NithishRamannaGowda_P1.zip` with one top-level project directory. The archive excludes `.git/`, `.github/`, caches, virtual environments, bytecode, and nested zip files. CI extracts it into a fresh directory, rebuilds the Compose stack, seeds it, reruns targeted concurrency/allocator tests and invariant checks, then uploads the verified archive as the `NithishRamannaGowda_P1-submission` workflow artifact.

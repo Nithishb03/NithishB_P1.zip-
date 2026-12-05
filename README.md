@@ -87,23 +87,29 @@ The hot-SKU benchmark resets its fixture for each shard count, warms the API and
 
 ## Measured results
 
-**Phase 7 baseline verification** (GitHub Actions Run `47378785539`):
+**Final Phase 8.2 verification — GitHub Actions Run #23** ([run 47389435043](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47389435043), commit `d376d9c6b39395f176501a0ff4b099ed4ad4cd1d`): all workflow gates passed.
 
-- 27/27 integration tests passed.
-- Live mid-saga SIGKILL recovery passed.
-- 5,000 checkout attempts, 500/500 exact idempotency replays, zero unexpected errors, zero leaked reservations, and all six invariants passed.
+- **Integration suite:** 30/30 tests passed across the two FastAPI replicas behind Nginx.
+- **Allocation benchmark (250 orders):**
+  - Naive greedy: 100.00% split-shipment, 4.552 average shipments/order, 25.77 km average total distance.
+  - Branch-and-Bound: 0.00% split-shipment, 1.000 average shipments/order, 44.62 km average total distance; 1.587 ms average / 2.899 ms p95 solver latency; 100% proven optimal.
+  - The optimizer reduced split shipments by 100 percentage points. Distance is the tie-break objective after minimizing shipment count, so the lower shipment count does not imply a shorter total distance.
+- **Hot-SKU sharding benchmark:** three paired alternating rounds, 400 transactions/requests per configuration per round (1,200 per configuration).
 
-**Phase 8.1 latest verification attempt** (GitHub Actions Run `47386684469`, commit `7f71113514fbcea535a0d28002530ae541b924c0`):
+  **Layer A — direct PostgreSQL `reserve_items` transactions (concurrency 32):**
+  - K=1: 231.27 txn/s; K=8: 314.66 txn/s — **1.361× speedup (+36.1%)**.
+  - HOT updates: **97.7% overall (2,378 / 2,435 updates)**; K=1 was 99.2%, K=8 was 96.1%.
+  - The sampled update plan used the `pk_inventory_shards` index scan and emitted 75 WAL bytes/update. Zero conservation violations.
 
-- **Integration tests:** 30/30 passed in 18.33 seconds.
-- **Allocation benchmark:** 250 orders; naive greedy split-shipment rate 100.00% and 4.552 average shipments/order; Branch-and-Bound split-shipment rate 0.00% and 1.000 average shipments/order; 100% proven optimal.
-- **Hot-SKU benchmark:** three alternating paired rounds, 400 requests per round, concurrency 48. Each configuration returned 1,200/1,200 HTTP 201 responses and passed its six applicable inventory checks with zero conservation violations.
-  - 1 shard: aggregate 197.38 req/s; median p50/p95/p99 = 179.94 / 724.26 / 960.43 ms.
-  - 8 shards: aggregate 148.07 req/s; median p50/p95/p99 = 214.45 / 902.34 / 1,513.37 ms.
-  - 8-shard speedup: **0.750x (-25.0%)**. The required strict `throughput_8_shards > throughput_1_shard` gate therefore **failed**.
-- The full chaos, fresh-unzip, and artifact-upload stages were skipped after the strict benchmark failure. Do not treat the earlier Phase 8 Run #14 archive as matching the current `main` HEAD.
+  **Layer B — end-to-end HTTP through Nginx and two FastAPI replicas (concurrency 48):**
+  - K=1: 133.66 req/s; K=8: 92.12 req/s (0.689×).
+  - Each configuration returned 1,200/1,200 HTTP 201 responses with zero conservation violations; replica distribution was exactly 600/600 across api-1 and api-2.
+  - The direct database speedup did not carry through the full HTTP path on the single shared 2-vCPU CI runner. Proxying, Python/Pydantic serialization, planning queries, and a separate idempotency-claim round trip dominate wall-clock time relative to the roughly 0.3 ms shard update, illustrating Amdahl's Law; the end-to-end regression is reported rather than hidden.
 
-The first Phase 8 single-sample run (#14) measured a +2.7% 8-shard gain, but the later paired runs did not reproduce it. The result is intentionally reported as unresolved rather than presenting a noisy one-off gain as a performance claim. The current submission is **not yet Phase 8 approved**, and no final verified archive has been produced for the latest `main` commit.
+- **Chaos and crash recovery:** 5,000 checkout attempts at concurrency 80; api-1 was killed with SIGKILL after 1,500 requests, followed by 500 exact replays. The load recorded 4,999 application responses (500×201, 27×202, 48×402, 4,424×409) and one expected kill-window drop. Replays matched exactly 500/500, and order count remained 575/575. A live mid-saga SIGKILL recovered to order `CONFIRMED` / reservation `COMMITTED`. Final inventory: 1,200 sold / 0 reserved / 1,995 available. All 6/6 invariants passed.
+- **Clean-unzip packaging:** the dry run packaged 42 files under the single top-level folder `NithishRamannaGowda_P1/`, with no `.git`, `.github`, caches, virtual environments, bytecode, or nested zip files. Fresh extraction, rebuild, and targeted verification passed, including 10/10 tests.
+
+The workflow artifact for this exact Run #23 is [NithishRamannaGowda_P1-submission](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47389435043/artifacts/15870221463) (artifact ID `15870221463`; SHA-256 `72b06a82776ef94ba9e2f438bd10f20f6c1061c4b771bf50ff0a1639b3be211c`). It expires 2026-12-18. This artifact is the verified Phase 8.2 package; a later documentation-only commit requires its own workflow artifact before it can be called the latest-HEAD artifact.
 
 ## Known limits
 

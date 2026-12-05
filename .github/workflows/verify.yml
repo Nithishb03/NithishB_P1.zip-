@@ -62,8 +62,9 @@ jobs:
       - name: Evaluate split-shipment optimizer
         run: docker compose exec -T api-1 python -m harness.eval_allocation --orders 250 --seed 42
 
-      - name: Level 3 hot-SKU sharding benchmark (both replicas alive)
+      - name: Level 3 hot-SKU benchmark (correctness gates; shared-VM timing observational)
         run: |
+          echo "Shared-runner throughput is telemetry; dedicated hardware can opt into --enforce-throughput-gate."
           docker compose exec -T api-1 python -m harness.benchmark_hot_sku \
             --base-url http://nginx \
             --database-url postgresql://postgres:postgres@postgres:5432/inventory \

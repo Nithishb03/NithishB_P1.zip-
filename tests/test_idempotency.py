@@ -83,6 +83,39 @@ async def test_inflight_duplicate_waits_across_replicas_and_replays(db):
 
 
 @pytest.mark.asyncio
+async def test_long_running_request_is_not_taken_over_and_retry_replays(db):
+    seed_sku(db, "SKU-IDEMP-LONG", "W-IDEMP-LONG", 10, 0, 4)
+    body = {"items": [{"sku_id": "SKU-IDEMP-LONG", "qty": 3}]}
+    key = "k-long-running-1"
+    headers = {"Idempotency-Key": key}
+
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=45) as client:
+        # The request deliberately runs longer than the 14-second duplicate wait.
+        # Its 30-second lease must remain live, so the duplicate cannot take over.
+        first_task = asyncio.create_task(client.post(
+            "/reservations",
+            headers={**headers, "X-Test-Delay-Ms": "15000"},
+            json=body,
+        ))
+        await asyncio.sleep(0.2)
+        duplicate = await client.post("/reservations", headers=headers, json=body)
+
+        assert duplicate.status_code == 409
+        assert duplicate.headers.get("Retry-After") == "1"
+        assert duplicate.json()["error"] == "IDEMPOTENCY_IN_PROGRESS"
+
+        first = await first_task
+        assert first.status_code == 201
+
+        replay = await client.post("/reservations", headers=headers, json=body)
+
+    assert replay.status_code == first.status_code
+    assert replay.json() == first.json()
+    assert count_reservations(db, key) == 1
+    assert get_stock(db, "SKU-IDEMP-LONG", "W-IDEMP-LONG") == (7, 3)
+
+
+@pytest.mark.asyncio
 async def test_high_concurrency_duplicate_burst_executes_once(db):
     seed_sku(db, "SKU-IDEMP-BURST", "W-IDEMP-BURST", 20, 0, 8)
     body = {"items": [{"sku_id": "SKU-IDEMP-BURST", "qty": 4}]}

@@ -98,7 +98,7 @@ async def create_reservation(
 
         if settings.enable_test_hooks and test_delay_ms is not None:
             try:
-                delay = max(0, min(int(test_delay_ms), 2000))
+                delay = max(0, min(int(test_delay_ms), 20000))
             except ValueError:
                 delay = 0
             if delay:

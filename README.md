@@ -17,7 +17,7 @@ Concurrent flash-sale checkouts, ambiguous payment gateway timeouts, and naive n
 
 ## System Architecture
 
-The backend services run in Docker Compose (`postgres`, `payment-mock`, `api-1`, `api-2`, `nginx`). The React + TypeScript dashboard runs locally via Vite (`:5173` in dev, `:4173` in preview) and proxies browser requests through `vite.config.ts` so no CORS modifications are required in FastAPI or Nginx:
+The complete stack runs in Docker Compose: `postgres`, `payment-mock`, `api-1`, `api-2`, `nginx`, and the production `frontend` container. Open the dashboard at `http://localhost:3000`. The frontend container serves the built React + TypeScript single-page app with its own Nginx server; that server proxies API requests to the backend services. For optional local development, Vite runs on `:5173` (and preview on `:4173`) using the proxy rules in `vite.config.ts`:
 
 - `/api/*` → Nginx (`http://localhost:8000`) → round-robin across `api-1` and `api-2`
 - `/api-replica-1/*` → `api-1` direct (`http://localhost:8002`) for direct replica health checks
@@ -124,6 +124,8 @@ See [DESIGN.md](DESIGN.md) for the full design rationale and four hard cores:
 │   ├── main.py                     # FastAPI app, lifespan workers, /health
 │   └── schemas.py                  # Strict request/response Pydantic contracts
 ├── frontend/
+│   ├── Dockerfile                 # Multi-stage production build + static Nginx server
+│   ├── nginx.conf                 # SPA serving and API reverse-proxy routes
 │   ├── src/
 │   │   ├── components/             # KpiCard, StateViews, StatusBadge, ToastContainer
 │   │   ├── hooks/                  # useDashboardStore context & localStorage ID index
@@ -191,7 +193,7 @@ git clone https://github.com/Nithishb03/NithishB_P1.zip-.git
 cd NithishB_P1.zip-
 ```
 
-### 2. Start the backend services (Docker Compose)
+### 2. Start the complete application (Docker Compose)
 
 ```bash
 docker compose up --build -d
@@ -199,6 +201,7 @@ docker compose ps
 ```
 
 Exposed host ports:
+- **Frontend dashboard:** `http://localhost:3000`
 - **Nginx load balancer:** `http://localhost:8000`
 - **Payment simulator (`payment-mock`):** `http://localhost:8001`
 - **Direct `api-1`:** `http://localhost:8002`
@@ -230,23 +233,18 @@ Open FastAPI Swagger documentation at `http://localhost:8000/docs`.
 docker compose exec -T api-1 python -m harness.seed_data --reset --warehouse-shards 8 --store-shards 1 --seed 42
 ```
 
-### 5. Configure and start the frontend dashboard
+### 5. Open the frontend dashboard
 
-The frontend runs locally on the host via Vite (it is not containerized in `docker-compose.yml`).
+The production frontend is built and started by Docker Compose. After `docker compose up --build -d`, open `http://localhost:3000`; no separate frontend command is required. The frontend container serves the compiled SPA and proxies `/api/`, `/api-replica-1/`, and `/payment-api/` to the backend services.
 
-```bash
-cd frontend
-cp .env.example .env   # optional; defaults use Vite proxy paths
-npm install
-npm run dev
-```
+For optional frontend development with Vite and hot reload, run:
 
 Default environment variables in `frontend/.env.example`:
 - `VITE_API_BASE_URL=/api` (proxied to `VITE_PROXY_API_TARGET=http://localhost:8000`)
 - `VITE_API1_BASE_URL=/api-replica-1` (proxied to `VITE_PROXY_API1_TARGET=http://localhost:8002`)
 - `VITE_PAYMENT_BASE_URL=/payment-api` (proxied to `VITE_PROXY_PAYMENT_TARGET=http://localhost:8001`)
 
-Open the dashboard at `http://localhost:5173`. To serve the production bundle locally via Vite preview:
+Open the Vite development dashboard at `http://localhost:5173`. To serve the production bundle locally via Vite preview:
 
 ```bash
 cd frontend

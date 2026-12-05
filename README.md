@@ -73,7 +73,7 @@ See [DESIGN.md](DESIGN.md) for the full design rationale and four hard cores:
 2. **Checkout saga & payment uncertainty (`app/services/saga.py`):** Tx 1 transitions the reservation to `CHECKOUT_LOCKED` and inserts the order as `PAYMENT_PENDING` before calling `payment-mock`. No DB transaction or row lock is held during HTTP I/O. Success advances to `PAYMENT_SUCCEEDED` → `ALLOCATING` → `CONFIRMED`; `402` runs `compensate_order_decline` and releases shards (`RELEASED`); timeouts/5xx transition to `PAYMENT_UNKNOWN` (`HTTP 202`) while keeping stock held.
 3. **Cross-replica idempotency (`app/services/idempotency.py`):** `POST /reservations` and `POST /checkout` require `Idempotency-Key`. Canonical SHA-256 request hashes detect mismatched reuse (`409 IDEMPOTENCY_KEY_REUSE_MISMATCH`), completed responses replay identically across replicas, and expired `IN_PROGRESS` leases (`30s`) are safely taken over or recovered from committed domain rows.
 4. **Bounded Branch-and-Bound allocator (`app/services/allocator.py`):** Filters infeasible candidates, prunes dominated nodes, checks single-shipment solutions, computes a capacitated greedy upper bound, and runs bounded Branch-and-Bound (`20 ms` / `2,000` nodes) minimizing shipment count first and Haversine distance second.
-5. **Workers & crash recovery (`app/services/workers.py`):** Both `api-1` and `api-2` run `expiry_sweeper` (`1s` interval), `reconcile_unknown_payments` (`1s` interval, exponential backoff querying `GET /charges/{order_id}`), and `saga_recovery_loop` (`2s` interval claiming expired `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` / `ALLOCATING` leases).
+**Supporting workers & crash recovery (`app/services/workers.py`):** Both `api-1` and `api-2` run `expiry_sweeper` (`1s` interval), `reconcile_unknown_payments` (`1s` interval, exponential backoff querying `GET /charges/{order_id}`), and `saga_recovery_loop` (`2s` interval claiming expired `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` / `ALLOCATING` leases).
 
 ---
 
@@ -363,9 +363,9 @@ python -m harness.load_and_chaos --base-url http://localhost:8000 \
 
 ## Measured Results & Verification Status
 
-### 1. CI Run #34 — Full Submission Verification
+### 1. CI benchmark baseline — Run #34; latest verification — Run #42
 
-The latest recorded CI verification is [Run #34](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47489907903) (5 December 2026). These measurements come from the shared GitHub Actions runner; throughput values are observational and should not be treated as dedicated-hardware performance guarantees.
+Benchmark measurements below were recorded in [Run #34](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47489907903) (5 December 2026). The latest full submission verification is [Run #42](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47492756302), which passed after the final reservation-TTL and inventory deadlock fixes. These benchmark measurements come from the shared GitHub Actions runner; throughput values are observational and should not be treated as dedicated-hardware performance guarantees.
 
 - **Integration suite:** `31/31` tests passed across the two FastAPI replicas behind Nginx.
 - **Allocation benchmark (250 orders, seed 42):**
@@ -376,7 +376,7 @@ The latest recorded CI verification is [Run #34](https://github.com/NithishB03/N
   - HTTP layer aggregate: K=1 `127.17 req/s`; K=8 `93.50 req/s`; all `1,200/1,200` requests returned HTTP `201` for each configuration across the three rounds.
   - Aggregate HOT updates: `2,362/2,426 = 97.4%`, above the `>50%` correctness gate. All reported hot-SKU invariant audits had zero violations. Shared-runner timing is telemetry, not a throughput gate.
 - **5,000-checkout chaos and recovery:** `4,999/5,000` application responses were recorded during the live `api-1` SIGKILL test (`494×201`, `28×202`, `45×402`, `4,432×409`); one request dropped during the kill window and there were zero unexpected non-application errors. The surviving replica remained alive. Exact idempotency replays passed `500/500` with the order count unchanged (`567/567`). Recovery settled with `0` reserved/in-flight operations, final stock of `1,200` sold / `0` reserved / `1,995` available, and `6/6` invariants passed.
-- **Clean-unzip packaging:** the fresh-unzip targeted suite passed `10/10` tests and the verified archive was uploaded as [NithishRamannaGowda_P1-submission](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47489907903/artifacts/15920361610) (artifact ID `15920361610`; SHA-256 `0a1a5edfaff4b52107891a191c8b08674bb423df53425c93f66e15cc588fe7d7`; size `145,232` bytes).
+- **Clean-unzip packaging:** Run #34's fresh-unzip targeted suite passed `10/10` tests. The latest Run #42 also completed clean archive extraction/audit and fresh-unzip Docker build/smoke tests; its [NithishRamannaGowda_P1-submission artifact](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47492756302/artifacts/15920952848) (artifact ID `15920952848`) is `144,963` bytes with SHA-256 `11e11b6e0627fade6680e2cabf9c7d5f2926c8e7fca462fb9d59b90ac7722c8f`.
 
 ### 2. Local Full-Stack Verification Summary
 

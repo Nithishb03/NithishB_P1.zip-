@@ -16,6 +16,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install and verify frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
       - name: Python syntax check
         run: |
           python -m py_compile $(find app harness tests -name '*.py' -type f)
@@ -115,9 +129,17 @@ jobs:
           test -f DESIGN.md
           test -f README.md
           test -f docker-compose.yml
+          test -f frontend/package.json
+          test -f frontend/package-lock.json
+          test -f frontend/Dockerfile
+          test -f frontend/nginx.conf
           test -d app
           test -d tests
           test -d harness
+          test -f frontend/Dockerfile
+          test -f frontend/nginx.conf
+          test -f frontend/package.json
+          test -f frontend/package-lock.json
           ! find . -name .git -o -name .github -o -name __pycache__ -o -name .pytest_cache -o -name .venv | grep .
           ! find . -name '*.pyc' -o -name '*.zip' | grep .
 
@@ -132,6 +154,7 @@ jobs:
             sleep 1
           done
           curl -fsS http://localhost:8000/health
+          curl -fsS http://localhost:3000/health
           docker compose -p submission-dry-run exec -T api-1 python -m harness.seed_data --reset --seed 42
           docker compose -p submission-dry-run exec -T -e BASE_URL=http://nginx api-1 pytest -v tests/test_concurrency_races.py tests/test_allocator.py
           docker compose -p submission-dry-run exec -T api-1 python -m harness.check_invariants

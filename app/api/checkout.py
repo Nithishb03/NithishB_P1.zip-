@@ -44,7 +44,7 @@ async def checkout(
         if claim.action == Action.REPLAY:
             return JSONResponse(status_code=claim.response_status,content=claim.response_body)
         if settings.enable_test_hooks and test_delay_ms is not None:
-            try: delay=max(0,min(int(test_delay_ms),2000))
+            try: delay=max(0,min(int(test_delay_ms),20000))
             except ValueError: delay=0
             if delay: await asyncio.sleep(delay/1000.0)
         if claim.action == Action.RECOVER:

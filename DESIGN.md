@@ -2,25 +2,30 @@
 
 ## Architecture
 
-PostgreSQL 17 is the durable source of truth. Nginx routes clients to two stateless FastAPI replicas; both replicas share the database and run the same three database-backed workers. Payment-mock is an external HTTP dependency, not part of a database transaction.
+PostgreSQL 17 is the durable source of truth. The browser loads the production React + TypeScript single-page application from the frontend container (Nginx on host port 3000). That frontend Nginx serves static assets and reverse-proxies API paths: `/api/` to the backend Nginx load balancer, `/api-replica-1/` to api-1 for a direct health probe, and `/payment-api/` to payment-mock. Backend Nginx (host port 8000) routes requests to two stateless FastAPI replicas; both share PostgreSQL and run the same three database-backed workers. Payment-mock (host port 8001) is an external HTTP dependency, not part of a database transaction.
 
 ```text
-                 Client / Harness
-                       |
-                    Nginx :8000
-                    /         \
-                api-1         api-2
-                 |              |
-        +--------+--------------+--------+
-        |        |              |        |
-   Expiry Sweeper |       Payment Reconciler
-          Saga Crash Recovery (worker loops run on both replicas)
-                 |              |
-             PostgreSQL 17   payment-mock :8001
-             (durable state)  (HTTP charge API)
+Browser
+   |
+Frontend Nginx :3000 (serves built React SPA)
+   |                 |                         |
+ /api/             /api-replica-1/           /payment-api/
+   |                 |                         |
+Backend Nginx :8000 api-1 :8000             payment-mock :8001
+   |                 |                         ^
+   +-------> api-1 / api-2                    |
+                |                             |
+       +--------+-----------------------------+
+       |        |              |
+  Expiry Sweeper |       Payment Reconciler
+       Saga Crash Recovery (worker loops on both replicas)
+                |
+           PostgreSQL 17
+           (durable state)
 ```
 
-Each replica runs the **Expiry Sweeper**, **Payment Reconciler**, and **Saga Crash Recovery** loops. Workers claim rows with `FOR UPDATE SKIP LOCKED`; API state is not sticky to a replica. Nginx provides round-robin routing and passive failover. Compose publishes Nginx on 8000, payment-mock on 8001, api-1 on 8002, and PostgreSQL on 5432 for the assessment harness.
+Each replica runs the **Expiry Sweeper**, **Payment Reconciler**, and **Saga Crash Recovery** loops. Workers claim rows with `FOR UPDATE SKIP LOCKED`; API state is not sticky to a replica. Backend Nginx provides round-robin routing and passive failover. Compose publishes the frontend on 3000, backend Nginx on 8000, payment-mock on 8001, api-1 on 8002, and PostgreSQL on 5432 for the assessment harness. For optional local frontend development, Vite serves on 5173 and uses equivalent proxy paths.
+
 
 ## Four hard cores
 

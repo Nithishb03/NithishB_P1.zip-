@@ -1,246 +1,220 @@
-# Omnichannel Inventory Reservation & Allocation Engine
+# APTOS P1 — Omnichannel Inventory Reservation & Allocation Engine
 
-A distributed, multi-replica inventory reservation and checkout backend designed to demonstrate **concurrency-safe stock management, idempotent APIs, payment-saga recovery, and shipment allocation optimization**.
+A full-stack omnichannel inventory reservation, checkout, and fulfillment allocation platform. It combines a multi-replica FastAPI backend, PostgreSQL 17 sharded stock ledger, Nginx reverse proxy/load balancer, payment simulator, and a React + TypeScript operational dashboard.
 
-The service runs two stateless FastAPI replicas behind Nginx. Both replicas use PostgreSQL 17 as the durable source of truth and communicate with a separate payment simulator over HTTP. The system is containerized with Docker Compose and includes integration, performance, invariant, packaging, and chaos-verification harnesses.
+## Problem & Capabilities
 
-> **Project scope:** This repository delivers a backend/API system. It does not include a customer-facing web frontend or production payment gateway.
+Concurrent flash-sale checkouts, ambiguous payment gateway timeouts, and naive nearest-node fulfillment create three failure modes: overselling, leaked stock holds, and unnecessary split shipments. APTOS P1 addresses these with:
+
+- **Frontend dashboard (`frontend/`):** React + TypeScript control plane for live inventory inspection, reservation creation/lookup, order tracking, Branch-and-Bound allocation visualization, checkout/idempotency testing, and service health probing.
+- **FastAPI multi-replica backend (`app/`):** Stateless `api-1` and `api-2` replicas sharing PostgreSQL 17, protected by canonical request-hashed `Idempotency-Key` semantics (`POST /reservations`, `POST /checkout`).
+- **PostgreSQL 17 sharded inventory (`migrations/001_init.sql`):** Per-shard counters (`K=8` warehouse shards, `K=1` store shard) with `fillfactor=70`, HOT-update optimization, `CHECK` conservation constraints, and strict protection of `safety_stock`.
+- **Checkout saga & payment reconciliation:** Commits `PAYMENT_PENDING` and `CHECKOUT_LOCKED` before external payment HTTP I/O, compensates declines (`HTTP 402`), and holds stock on `PAYMENT_UNKNOWN` (`HTTP 202`) until background workers resolve status via `GET /charges/{order_id}`.
+- **Bounded Branch-and-Bound allocation optimizer:** Minimizes shipment count lexicographically first and breaks ties by total Haversine distance within a `20 ms` / `2,000`-node budget, persisting solver explanations in PostgreSQL JSONB.
+- **Crash recovery & background workers:** `expiry_sweeper`, `reconcile_unknown_payments`, and `saga_recovery_loop` run on both API replicas using `FOR UPDATE SKIP LOCKED` and lease timestamps to recover from mid-saga `SIGKILL` failures.
 
 ---
 
-## Contents
+## System Architecture
 
-- [Highlights](#highlights)
-- [System architecture](#system-architecture)
-- [Request and checkout flow](#request-and-checkout-flow)
-- [Technology stack](#technology-stack)
-- [Repository layout](#repository-layout)
-- [Prerequisites](#prerequisites)
-- [Run locally](#run-locally)
-- [Verify the services](#verify-the-services)
-- [API overview](#api-overview)
-- [Example API usage](#example-api-usage)
-- [Tests and engineering harnesses](#tests-and-engineering-harnesses)
-- [Latest verified results](#latest-verified-results)
-- [Design decisions and limitations](#design-decisions-and-limitations)
-- [Submission package](#submission-package)
+The backend services run in Docker Compose (`postgres`, `payment-mock`, `api-1`, `api-2`, `nginx`). The React + TypeScript dashboard runs locally via Vite (`:5173` in dev, `:4173` in preview) and proxies browser requests through `vite.config.ts` so no CORS modifications are required in FastAPI or Nginx:
 
-## Highlights
-
-- **Multi-replica API:** two FastAPI instances behind an Nginx reverse proxy.
-- **Sharded inventory counters:** warehouse inventory is split across counter shards to reduce contention on popular SKUs.
-- **Oversell protection:** conditional atomic updates, row-level locking, database constraints, and consistent lock ordering protect stock.
-- **Reservation lifecycle:** temporary stock holds expire and are released by background workers.
-- **Idempotent operations:** reservation and checkout retries can return the original response without duplicating work.
-- **Payment saga:** payment is performed outside the database transaction; declines are compensated and ambiguous outcomes remain pending for reconciliation.
-- **Crash recovery:** a surviving replica can resume eligible in-progress saga work after another replica stops unexpectedly.
-- **Branch-and-Bound allocation:** the allocator minimizes shipment count and then uses Haversine distance as a tie-break objective.
-- **Allocation explanations:** the selected fulfilment nodes and solver reasoning are persisted and exposed through an API.
-- **Verification tooling:** integration tests, inventory invariant checks, load tests, hot-SKU benchmarks, crash tests, and clean-package checks.
-
-## System architecture
-
-PostgreSQL is the durable source of truth for inventory, reservations, orders, idempotency records, allocations, and saga progress. The API replicas are stateless with respect to durable business state.
+- `/api/*` → Nginx (`http://localhost:8000`) → round-robin across `api-1` and `api-2`
+- `/api-replica-1/*` → `api-1` direct (`http://localhost:8002`) for direct replica health checks
+- `/payment-api/*` → `payment-mock` (`http://localhost:8001`) for simulator health and `GET /charges/{order_id}` inspection
 
 ```mermaid
-flowchart TB
-    Client[Client / Test Harness]
-    Proxy[Nginx Reverse Proxy :8000]
-    API1[FastAPI Replica api-1 :8002]
-    API2[FastAPI Replica api-2]
-    DB[(PostgreSQL 17 :5432)]
-    Pay[Payment Simulator :8001]
+flowchart TD
+    User["User / Administrator"] --> FE["React + TypeScript Frontend (Vite :5173)"]
 
-    Client --> Proxy
-    Proxy --> API1
-    Proxy --> API2
-    API1 <--> DB
-    API2 <--> DB
-    API1 -->|HTTP payment request / status query| Pay
-    API2 -->|HTTP payment request / status query| Pay
+    FE -->|"/api/* -> :8000"| Nginx["Nginx Reverse Proxy / Load Balancer (:8000)"]
+    FE -->|"/api-replica-1/* -> :8002"| API1
+    FE -->|"/payment-api/* -> :8001"| Pay["Payment Mock Service (:8001)"]
+
+    Nginx --> API1["FastAPI Replica 1 (api-1 :8000 / host :8002)"]
+    Nginx --> API2["FastAPI Replica 2 (api-2 :8000)"]
+
+    API1 -->|"Reservations / Checkout Saga / Allocation Optimizer"| PG["PostgreSQL 17 (:5432)"]
+    API2 -->|"Reservations / Checkout Saga / Allocation Optimizer"| PG
+
+    PG --- Data["inventory_nodes, inventory_shards, reservations, orders, order_allocations, idempotency_keys"]
+
+    API1 -.->|"Background Workers (SKIP LOCKED)"| W1["Expiry Sweeper / Payment Reconciler / Saga Recovery"]
+    API2 -.->|"Background Workers (SKIP LOCKED)"| W1
+    W1 --> PG
+
+    API1 -->|"HTTP POST /charges & GET /charges/{id}"| Pay
+    API2 -->|"HTTP POST /charges & GET /charges/{id}"| Pay
 ```
 
-### Background workers
+---
 
-Each API replica runs database-backed worker loops:
+## Frontend Dashboard
 
-1. **Expiry Sweeper** — finds expired reservations and releases their held stock.
-2. **Payment Reconciler** — checks payment outcomes that were previously ambiguous.
-3. **Saga Crash Recovery** — resumes eligible checkout work left incomplete by a process failure.
+Built with React, TypeScript, Vite, Tailwind CSS, Recharts, Lucide React, and Axios in `frontend/`:
 
-Workers coordinate through PostgreSQL row claims using `FOR UPDATE SKIP LOCKED`. This allows both replicas to run the worker loops without relying on sticky sessions or in-memory ownership.
+- **Overview (`OverviewPage`):** Displays live inventory KPIs (`Available`, `Reserved`, `Sold`) aggregated across `SKU-001`–`SKU-050`, tracked order counts (`Confirmed`, `Declined`), inventory and order status charts, an inline Order UUID tracker, and a 5-service health summary.
+- **Inventory (`InventoryPage`):** Provides SKU search, warehouse (`W1`–`W5`) and stock-status filters, custom `(sku_id, node_id)` lookup (`GET /inventory/{sku_id}/{node_id}`), and a per-warehouse breakdown inspector.
+- **Reservations (`ReservationsPage`):** Supports creating reservations (`POST /reservations`), looking up reservations by UUID (`GET /reservations/{id}`), filtering by status (`ACTIVE`, `CHECKOUT_LOCKED`, `COMMITTED`, `RELEASED`, `EXPIRED`), live TTL countdowns, and shard-level line inspection.
+- **Orders (`OrdersPage`):** Looks up orders via `GET /orders/{order_id}`, filters tracked orders by status or identifier, and displays committed allocations, payment references, reservation status, and timestamps.
+- **Allocation (`AllocationPage`):** Integrates `GET /orders/{order_id}/allocation-explanation` to render actual Branch-and-Bound solver statistics (`strategy`, `elapsed_ms`, `nodes_explored`, `PROVEN OPTIMAL` / `INCUMBENT`), Naive Greedy comparison charts, selected node distances, and skipped closer nodes (`SAFETY_STOCK_PROTECTED`, `WOULD_SPLIT_SHIPMENT`).
+- **Checkout & Payments (`PaymentsPage`):** Provides a live `POST /checkout` console (Direct or Reservation mode, `X-Mock-Outcome` selector, `Idempotency-Key` replay, automatic `202 PAYMENT_UNKNOWN` polling), a payment/saga status table cross-referenced with `payment-mock`, and an attempt log.
+- **System Health (`HealthPage`):** Probes Nginx (`:8000`), `api-1` (`:8002`), `api-2` (via Nginx `X-Replica-Id` round-robin probes), PostgreSQL (from `/health` `database`), and `payment-mock` (`:8001`), charting per-request probe latency and replica distribution.
 
-### Local service map
+> Note: Because the backend does not expose global list endpoints (`GET /inventory`, `GET /nodes`, `GET /reservations`, or `GET /orders`), inventory scans query `SKU-001`–`SKU-050` directly and the Orders/Reservations views persist queried/created UUIDs in `localStorage` while fetching live state from PostgreSQL via FastAPI. No dashboard screenshots are currently stored in the repository.
 
-| Service | Container / role | Host port | Purpose |
-|---|---|---:|---|
-| Nginx | `nginx` | `8000` | Client entry point and load balancer |
-| FastAPI replica 1 | `api-1` | `8002` | API instance; directly exposed for diagnostics |
-| FastAPI replica 2 | `api-2` | Internal | Second API instance behind Nginx |
-| Payment simulator | `payment-mock` | `8001` | Simulated charge and payment-status API |
-| PostgreSQL | `postgres` | `5432` | Persistent application database |
+---
 
-## Request and checkout flow
+## Backend Architecture
 
-### 1. Reservation
+See [DESIGN.md](DESIGN.md) for the full design rationale and four hard cores:
 
-1. A client submits one or more SKU/quantity lines to `POST /reservations`.
-2. The API checks available inventory and atomically moves units from `available` to `reserved`.
-3. The reservation and its item/shard ownership records are committed with the idempotency result.
-4. The reservation remains valid until its TTL expires or checkout changes its state.
-5. The Expiry Sweeper releases stock for reservations that expire.
+1. **Sharded stock counters (`app/services/inventory.py`):** `inventory_shards` stores `K=8` shards per warehouse and `K=1` per store with `fillfactor=70` and no mutable index on `available`, permitting PostgreSQL HOT updates. Reservations attempt a randomized O(1) primary-key update first, fall back to a single `FOR UPDATE SKIP LOCKED` CTE, and consolidate fragmented shards in ascending `(sku_id, node_id, shard_id)` order. Safety stock is excluded from `initial_sellable = GREATEST(0, initial_qty - safety_stock)` and enforced by `CHECK` constraints.
+2. **Checkout saga & payment uncertainty (`app/services/saga.py`):** Tx 1 transitions the reservation to `CHECKOUT_LOCKED` and inserts the order as `PAYMENT_PENDING` before calling `payment-mock`. No DB transaction or row lock is held during HTTP I/O. Success advances to `PAYMENT_SUCCEEDED` → `ALLOCATING` → `CONFIRMED`; `402` runs `compensate_order_decline` and releases shards (`RELEASED`); timeouts/5xx transition to `PAYMENT_UNKNOWN` (`HTTP 202`) while keeping stock held.
+3. **Cross-replica idempotency (`app/services/idempotency.py`):** `POST /reservations` and `POST /checkout` require `Idempotency-Key`. Canonical SHA-256 request hashes detect mismatched reuse (`409 IDEMPOTENCY_KEY_REUSE_MISMATCH`), completed responses replay identically across replicas, and expired `IN_PROGRESS` leases (`10s`) are safely taken over or recovered from committed domain rows.
+4. **Bounded Branch-and-Bound allocator (`app/services/allocator.py`):** Filters infeasible candidates, prunes dominated nodes, checks single-shipment solutions, computes a capacitated greedy upper bound, and runs bounded Branch-and-Bound (`20 ms` / `2,000` nodes) minimizing shipment count first and Haversine distance second.
+5. **Workers & crash recovery (`app/services/workers.py`):** Both `api-1` and `api-2` run `expiry_sweeper` (`1s` interval), `reconcile_unknown_payments` (`1s` interval, exponential backoff querying `GET /charges/{order_id}`), and `saga_recovery_loop` (`2s` interval claiming expired `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` / `ALLOCATING` leases).
 
-### 2. Checkout and payment
+---
 
-1. A client submits a checkout request with an `Idempotency-Key`.
-2. The service persists the order and moves the reservation into checkout processing.
-3. The payment request is sent to the payment simulator **outside** the PostgreSQL transaction.
-4. A definitive payment success continues to allocation and confirmation.
-5. A definitive decline triggers compensation and releases the held stock.
-6. A timeout or ambiguous result is recorded as `PAYMENT_UNKNOWN`; the API returns `202 Accepted` and stock remains held until reconciliation determines the outcome.
+## Technology Stack
 
-### 3. Allocation and confirmation
+### Frontend
+- **UI & Build:** React `18.3.1`, TypeScript `5.7.2`, Vite `6.0.5`
+- **Styling & Icons:** Tailwind CSS `3.4.17`, PostCSS, Autoprefixer, Lucide React `0.468.0`
+- **Data & Charts:** Axios `1.7.9`, Recharts `2.15.0`
 
-1. The allocator filters infeasible fulfilment nodes and prunes dominated candidates.
-2. It builds a feasible greedy upper bound and runs a bounded Branch-and-Bound search.
-3. The primary objective is to minimize the number of shipments; Haversine straight-line distance breaks ties.
-4. The allocation explanation and chosen fulfilment nodes are persisted.
-5. The order, inventory counters, allocation records, and idempotency completion are finalized transactionally.
+### Backend
+- **API Framework:** FastAPI `0.115.14`, Uvicorn (`uvicorn[standard]==0.34.0`)
+- **Database Driver & Config:** Psycopg 3 (`psycopg[binary,pool]>=3.2.0,<4.0.0`), Pydantic (`>=2.9.0,<3.0.0`), Pydantic Settings (`>=2.6.0,<3.0.0`)
+- **HTTP Client & Tests:** HTTPX (`>=0.27.0,<1.0.0`), Pytest (`>=8.3.0,<9.0.0`), `pytest-asyncio`
+- **Runtime:** Python `3.12-slim` in containers (`Dockerfile`, `harness/mock_payment/Dockerfile`)
 
-### 4. Replica failure and recovery
+### Database
+- **Engine:** PostgreSQL 17 (`postgres:17-alpine`, `max_connections=250`)
+- **Features Used:** `CHECK` conservation constraints, partial worker indexes (`WHERE status = ...`), `FOR UPDATE SKIP LOCKED`, `fillfactor=70` HOT updates, `JSONB` allocation explanations and idempotency payloads
 
-Order state and worker lease timestamps are persisted in PostgreSQL. If a replica is terminated during checkout, the other replica can claim eligible work after lease expiry and resume the idempotent finalization, compensation, or payment-reconciliation path.
+### Infrastructure
+- **Containers & Proxy:** Docker, Docker Compose, Nginx (`nginx:alpine` round-robin upstream with `keepalive 64` and `proxy_next_upstream`)
+- **CI:** GitHub Actions (`.github/workflows/verify.yml`)
 
-## Technology stack
+---
 
-| Area | Technology | Role |
-|---|---|---|
-| Language | Python 3.12 | Backend and harness implementation |
-| API framework | FastAPI | HTTP API and request handling |
-| ASGI server | Uvicorn | Runs each API replica |
-| Validation/configuration | Pydantic, pydantic-settings | Request schemas and application settings |
-| Database | PostgreSQL 17 | Durable transactional state |
-| Database driver | Psycopg 3 with binary and pool extras | PostgreSQL connectivity and connection pooling |
-| Reverse proxy | Nginx | Routes requests across API replicas |
-| Payment integration | HTTP payment simulator | Simulates charge and payment-status responses |
-| Containers | Docker | Packages application services |
-| Local orchestration | Docker Compose | Starts the complete multi-service system |
-| Testing | Pytest, pytest-asyncio, HTTPX | Integration and automated verification |
-| Optimization | Bounded Branch-and-Bound | Shipment allocation search |
-
-The pinned and bounded Python dependencies are listed in [requirements.txt](requirements.txt). Container images and service wiring are defined in [Dockerfile](Dockerfile) and [docker-compose.yml](docker-compose.yml).
-
-## Repository layout
+## Repository Structure
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── verify.yml              # CI build, tests, benchmarks, chaos, and packaging
 ├── app/
-│   ├── api/                 # HTTP route handlers
-│   ├── services/            # Reservation, checkout, allocation and worker logic
-│   ├── config.py            # Application configuration
-│   ├── db.py                # Database connectivity
-│   ├── entrypoint.py        # Replica startup and worker lifecycle
-│   ├── main.py              # FastAPI application
-│   └── schemas.py           # Request and response schemas
+│   ├── api/
+│   │   ├── checkout.py             # POST /checkout, GET /orders/{id}, allocation explanation
+│   │   ├── inventory.py            # GET /inventory/{sku_id} and /{node_id}
+│   │   └── reservations.py         # POST /reservations, GET /reservations/{id}
+│   ├── services/
+│   │   ├── allocator.py            # Bounded Branch-and-Bound + greedy baseline
+│   │   ├── idempotency.py          # Cross-replica SHA-256 request claims & replay
+│   │   ├── inventory.py            # Sharded reserve/release and summary queries
+│   │   ├── saga.py                 # Checkout saga state machine & compensation
+│   │   └── workers.py              # Expiry sweeper, payment reconciler, crash recovery
+│   ├── config.py                   # Pydantic environment settings
+│   ├── db.py                       # AsyncConnectionPool lifecycle & SELECT 1 health
+│   ├── entrypoint.py               # PID-1 supervisor for Uvicorn + SIGKILL test hook
+│   ├── main.py                     # FastAPI app, lifespan workers, /health
+│   └── schemas.py                  # Strict request/response Pydantic contracts
+├── frontend/
+│   ├── src/
+│   │   ├── components/             # KpiCard, StateViews, StatusBadge, ToastContainer
+│   │   ├── hooks/                  # useDashboardStore context & localStorage ID index
+│   │   ├── layouts/                # DashboardLayout (responsive sidebar & top bar)
+│   │   ├── pages/                  # Overview, Inventory, Reservations, Orders, Allocation, Payments, Health
+│   │   ├── services/               # Centralized Axios API client & health prober
+│   │   ├── types/                  # TypeScript API & UI contracts
+│   │   ├── utils/                  # Formatters, UUID validation, seeded constants
+│   │   ├── App.tsx
+│   │   ├── index.css
+│   │   ├── main.tsx
+│   │   └── vite-env.d.ts
+│   ├── .env.example
+│   ├── index.html
+│   ├── package.json
+│   ├── postcss.config.js
+│   ├── README.md
+│   ├── tailwind.config.js
+│   ├── tsconfig.json
+│   ├── tsconfig.node.json
+│   └── vite.config.ts              # Vite dev/preview proxy to Nginx, api-1, payment-mock
 ├── harness/
-│   ├── mock_payment/        # Payment simulator
-│   ├── seed_data.py         # Deterministic development data
-│   ├── eval_allocation.py   # Allocation benchmark
-│   ├── benchmark_hot_sku.py # Hot-SKU benchmark
-│   ├── check_invariants.py  # Inventory consistency checks
-│   ├── load_and_chaos.py    # Load, replay and replica-failure harness
-│   └── package_submission.py# Submission archive builder
+│   ├── mock_payment/
+│   │   ├── Dockerfile
+│   │   └── server.py               # Deterministic payment simulator (:8001)
+│   ├── benchmark_hot_sku.py        # Two-layer K=1 vs K=8 + HOT update benchmark
+│   ├── check_invariants.py         # Six-invariant PostgreSQL auditor
+│   ├── crash_demo.py               # Live mid-saga SIGKILL demonstration
+│   ├── eval_allocation.py          # 250-order split-shipment optimizer benchmark
+│   ├── load_and_chaos.py           # 5,000-checkout load + 500 replays + SIGKILL chaos
+│   ├── package_submission.py       # Clean single-root submission archive builder
+│   └── seed_data.py                # Deterministic 5 warehouses / 200 stores / 50 SKUs seeder
 ├── migrations/
-│   └── 001_init.sql         # Database schema and constraints
+│   └── 001_init.sql                # Idempotent PostgreSQL 17 schema & reloptions
 ├── nginx/
-│   └── nginx.conf           # Reverse-proxy configuration
-├── tests/                   # Automated tests
-├── .github/workflows/       # CI and submission packaging
-├── DESIGN.md                # Detailed design and consistency decisions
+│   └── nginx.conf                  # Upstream round-robin & passive failover config
+├── tests/
+│   ├── conftest.py
+│   ├── test_allocator.py
+│   ├── test_concurrency_races.py
+│   ├── test_crash_recovery.py
+│   ├── test_expiry_and_safety.py
+│   ├── test_idempotency.py
+│   └── test_saga_and_payment.py
+├── DESIGN.md
 ├── Dockerfile
 ├── docker-compose.yml
-├── requirements.txt
-└── README.md
+├── README.md
+└── requirements.txt
 ```
 
-## Prerequisites
+---
 
-- Docker Engine with the Docker Compose plugin (or Docker Desktop with its Linux container engine).
-- Git, to clone the repository.
-- `curl` for the command-line examples below (optional; a REST client or browser can also be used).
+## Installation and Execution
 
-No local Python installation is required for the standard Docker-based run. The application dependencies are installed inside the API image.
-
-## Run locally
+### Prerequisites
+- Docker Engine and Docker Compose plugin (`docker compose`)
+- Node.js (v18+ / v24 tested) and `npm`
+- Python 3.11+ (optional on host for running host-side chaos/invariant harness scripts)
 
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/NithishB03/NithishB_P1.zip-.git
+git clone https://github.com/Nithishb03/NithishB_P1.zip-.git
 cd NithishB_P1.zip-
 ```
 
-### 2. Build and start all services
+### 2. Start the backend services (Docker Compose)
 
 ```bash
 docker compose up --build -d
-```
-
-Check the containers:
-
-```bash
 docker compose ps
 ```
 
-Wait until PostgreSQL, the payment simulator, and both API replicas are healthy. Nginx starts after both API replicas pass their health checks.
+Exposed host ports:
+- **Nginx load balancer:** `http://localhost:8000`
+- **Payment simulator (`payment-mock`):** `http://localhost:8001`
+- **Direct `api-1`:** `http://localhost:8002`
+- **PostgreSQL 17:** `localhost:5432`
 
-### 3. Seed deterministic development inventory
+> `docker-compose.yml` sets `ENABLE_TEST_HOOKS=true` for the verification harness; set `ENABLE_TEST_HOOKS=false` in any non-test deployment.
 
-For a fresh local database, run:
-
-```bash
-docker compose exec api-1 python -m harness.seed_data --reset --warehouse-shards 8 --store-shards 1 --seed 42
-```
-
-The deterministic seed creates a development dataset containing 5 warehouses, 200 stores, 50 SKUs, and inventory shard rows.
-
-> **Warning:** `--reset` resets the seeded application data. Use it only when you intend to replace the current local assessment dataset. Do not run it against data you need to keep.
-
-### 4. Open the API documentation
-
-- Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs)
-- OpenAPI schema: [http://localhost:8000/openapi.json](http://localhost:8000/openapi.json)
-
-The API is accessed through Nginx on port `8000`.
-
-### 5. Stop the stack
+### 3. Verify backend health and Swagger docs
 
 ```bash
-docker compose down
-```
-
-This stops and removes the containers and network but keeps the named PostgreSQL volume. To also delete the local database volume and all data stored in it, use the following **destructive** command only when that is intended:
-
-```bash
-docker compose down -v
-```
-
-## Verify the services
-
-Run these checks after the stack has started:
-
-```bash
-# Nginx -> load-balanced API health
 curl -i http://localhost:8000/health
-
-# Direct health check for api-1
 curl -i http://localhost:8002/health
-
-# Payment simulator health
 curl -i http://localhost:8001/health
 ```
 
-To observe Nginx distributing requests across the replicas:
+Check round-robin balancing across both replicas through Nginx:
 
 ```bash
 for i in $(seq 1 10); do
@@ -248,23 +222,67 @@ for i in $(seq 1 10); do
 done
 ```
 
-The health response includes the replica identifier and database status. Nginx adds the replica header so that load distribution can be observed.
+Open FastAPI Swagger documentation at `http://localhost:8000/docs`.
 
-## API overview
+### 4. Seed deterministic inventory (5 warehouses, 200 stores, 50 SKUs)
 
-All application routes below are available through `http://localhost:8000`.
+```bash
+docker compose exec -T api-1 python -m harness.seed_data --reset --warehouse-shards 8 --store-shards 1 --seed 42
+```
 
-| Method | Endpoint | Description |
+### 5. Configure and start the frontend dashboard
+
+The frontend runs locally on the host via Vite (it is not containerized in `docker-compose.yml`).
+
+```bash
+cd frontend
+cp .env.example .env   # optional; defaults use Vite proxy paths
+npm install
+npm run dev
+```
+
+Default environment variables in `frontend/.env.example`:
+- `VITE_API_BASE_URL=/api` (proxied to `VITE_PROXY_API_TARGET=http://localhost:8000`)
+- `VITE_API1_BASE_URL=/api-replica-1` (proxied to `VITE_PROXY_API1_TARGET=http://localhost:8002`)
+- `VITE_PAYMENT_BASE_URL=/payment-api` (proxied to `VITE_PROXY_PAYMENT_TARGET=http://localhost:8001`)
+
+Open the dashboard at `http://localhost:5173`. To serve the production bundle locally via Vite preview:
+
+```bash
+cd frontend
+npm run build
+npm run preview   # serves on http://localhost:4173 with the same API proxies
+```
+
+---
+
+## API Reference
+
+All main API routes are served through Nginx at `http://localhost:8000` (and proxied at `/api/*` by Vite). The backend does not expose general collection-listing endpoints (`GET /inventory`, `GET /nodes`, `GET /reservations`, or `GET /orders`); lookups require `sku_id`, `reservation_id`, or `order_id`.
+
+### Main API (`:8000`)
+
+| Method & Path | Purpose | Relevant Statuses |
 |---|---|---|
-| `POST` | `/reservations` | Create an expiring inventory reservation |
-| `GET` | `/reservations/{reservation_id}` | Read reservation state and reserved items |
-| `POST` | `/checkout` | Start checkout and payment processing |
-| `GET` | `/orders/{order_id}` | Read order, payment, saga, and allocation state |
-| `GET` | `/orders/{order_id}/allocation-explanation` | Read the persisted allocation explanation |
-| `GET` | `/inventory/{sku_id}` | Read inventory counters |
-| `GET` | `/health` | Check API and database health |
+| `GET /health` | API and PostgreSQL (`SELECT 1`) health plus `X-Replica-Id` | `200`, `503` |
+| `GET /inventory/{sku_id}` | Aggregate stock counters across all nodes for one SKU | `200` |
+| `GET /inventory/{sku_id}/{node_id}` | Stock counters for one SKU at a specific warehouse or store | `200` |
+| `POST /reservations` | Create an expiring shard reservation; optional `preferred_node_id` pins a line | `201`, `400` missing key, `409` out of stock / idempotency |
+| `GET /reservations/{reservation_id}` | Read reservation status and shard-level items | `200`, `404` |
+| `POST /checkout` | Checkout an existing `reservation_id` or reserve `items` directly | `201` confirmed, `202` payment unknown, `402` declined, `409` conflict, `404`, `400` |
+| `GET /orders/{order_id}` | Read order/payment/saga status and committed allocations | `200`, `404` |
+| `GET /orders/{order_id}/allocation-explanation` | Read persisted Branch-and-Bound allocation explanation | `200`, `404` |
 
-### Important response behavior
+### Payment Simulator (`:8001`)
+
+| Method & Path | Purpose | Relevant Statuses |
+|---|---|---|
+| `GET /health` | Payment mock liveness check | `200` |
+| `POST /charges` | Idempotent simulated charge (`X-Mock-Outcome`: `succeed`, `decline`, `timeout_charged`, `timeout_uncharged`) | `200`, `402`, `504` |
+| `GET /charges/{charge_key}` | Read current charge record (`SUCCEEDED`, `DECLINED`, `NOT_FOUND`) | `200` |
+| `POST /admin/reset` | Clear in-memory mock charge store | `200` |
+
+**Idempotency:** `POST /reservations` and `POST /checkout` require a non-empty `Idempotency-Key` header. Same key + same endpoint and canonical JSON body replays the original HTTP status and body; reusing a key with a different request returns `409 IDEMPOTENCY_KEY_REUSE_MISMATCH`; concurrent in-flight retries return `409 IDEMPOTENCY_IN_PROGRESS`.
 
 | Situation | Expected behavior |
 |---|---|
@@ -293,119 +311,102 @@ curl -i -X POST http://localhost:8000/reservations \
   }'
 ```
 
-Use the returned reservation identifier in the checkout request. The exact checkout request schema is available from Swagger UI at `/docs`; consult that schema rather than guessing fields.
+---
 
-Read inventory:
+## Testing and Verification
+
+### Frontend Checks (`frontend/`)
 
 ```bash
-curl -i http://localhost:8000/inventory/SKU-001
+cd frontend
+npm run typecheck   # tsc --noEmit
+npm run build       # tsc -b && vite build
 ```
 
-Read a reservation or order:
+### Backend Integration Tests
+
+Run from repository root with the Compose stack running:
 
 ```bash
-curl -i http://localhost:8000/reservations/<reservation_id>
-curl -i http://localhost:8000/orders/<order_id>
-curl -i http://localhost:8000/orders/<order_id>/allocation-explanation
+docker compose exec -T -e BASE_URL=http://nginx api-1 pytest -v tests/
 ```
 
-## Tests and engineering harnesses
-
-Run commands from the repository root with the Docker Compose stack running.
-
-### Integration tests
+### Allocation, Hot-SKU, Invariants, and Chaos Harness
 
 ```bash
-docker compose exec api-1 pytest -v tests/
-```
+# 250-order split-shipment optimizer benchmark
+docker compose exec -T api-1 python -m harness.eval_allocation --orders 250 --seed 42
 
-### Allocation benchmark
-
-```bash
-docker compose exec api-1 python -m harness.eval_allocation --orders 250 --seed 42
-```
-
-### Inventory invariants
-
-```bash
-docker compose exec api-1 python -m harness.check_invariants
-docker compose exec api-1 python -m harness.check_invariants --require-zero-reserved
-```
-
-The second command enables the additional zero-reserved check, which is useful after a test run has settled and all expected reservations have been resolved.
-
-### Hot-SKU benchmark
-
-Both API replicas should be running. The benchmark exercises direct database transactions and HTTP requests through Nginx:
-
-```bash
-docker compose exec api-1 python -m harness.benchmark_hot_sku \
+# Level 3 hot-SKU sharding comparison (both replicas must be alive)
+docker compose exec -T api-1 python -m harness.benchmark_hot_sku \
   --base-url http://nginx \
   --database-url postgresql://postgres:postgres@postgres:5432/inventory \
-  --requests 400 --concurrency 48 --rounds 3 \
-  --shards-low 1 --shards-high 8
+  --requests 400 --concurrency 48 --rounds 3 --shards-low 1 --shards-high 8
+# Add --enforce-throughput-gate only on dedicated benchmarking hardware
+
+# Standalone six-invariant verifier (sixth check skipped unless flag supplied)
+docker compose exec -T api-1 python -m harness.check_invariants
+docker compose exec -T api-1 python -m harness.check_invariants --require-zero-reserved
+
+# Host-side live SIGKILL demo + 5,000-checkout chaos test
+python -m pip install httpx "psycopg[binary]" pydantic pydantic-settings
+python -m harness.crash_demo --api1-url http://localhost:8002 \
+  --database-url postgresql://postgres:postgres@localhost:5432/inventory \
+  --payment-url http://localhost:8001 --settle-timeout 45
+
+python -m harness.load_and_chaos --base-url http://localhost:8000 \
+  --database-url postgresql://postgres:postgres@localhost:5432/inventory \
+  --payment-url http://localhost:8001 --total-checkouts 5000 \
+  --concurrency 80 --replays 500 --kill-after 1500 \
+  --kill-cmd "docker compose kill -s KILL api-1" --settle-timeout 120 --seed 42
 ```
 
-Use `--enforce-throughput-gate` only on dedicated benchmarking hardware. Shared CI runners can have significant timing variation.
+---
 
-### Load, idempotency replay, and crash recovery
+## Measured Results & Verification Status
+
+### 1. Previously Verified Backend Release (CI Runs #23 and #24)
 
 This is a resource-intensive chaos test. Run it only against a disposable local assessment environment:
 
-```bash
-python -m pip install httpx "psycopg[binary]" pydantic pydantic-settings
-python -m harness.load_and_chaos \
-  --base-url http://localhost:8000 \
-  --database-url postgresql://postgres:postgres@localhost:5432/inventory \
-  --payment-url http://localhost:8001 \
-  --total-checkouts 5000 --concurrency 80 --replays 500 \
-  --kill-after 1500 \
-  --kill-cmd "docker compose kill -s KILL api-1" \
-  --settle-timeout 120 --seed 42
-```
+- **Integration suite:** `30/30` tests passed across the two FastAPI replicas behind Nginx.
+- **Allocation benchmark (250 orders):**
+  - Naive greedy: `100.00%` split-shipment, `4.552` average shipments/order, `25.77 km` average total distance.
+  - Branch-and-Bound: `0.00%` split-shipment, `1.000` average shipments/order, `44.62 km` average total distance; `1.587 ms` average / `2.899 ms` p95 solver latency; `100%` proven optimal.
+- **Hot-SKU sharding benchmark (3 paired rounds × 400 txns/reqs per config):**
+  - `inventory_shards` uses `fillfactor=70` with no mutable partial index on `available`, achieving **97.4%–97.7%** aggregate HOT updates (Run #23: `2,378/2,435`; Run #24: `2,351/2,413`), above the `>50%` gate, with zero conservation violations.
+  - **Run #23:** Layer A `K=1` `231.27 txn/s`, `K=8` `314.66 txn/s` (`1.361×`); **Run #24:** Layer A `K=1` `237.94 txn/s`, `K=8` `230.38 txn/s` (`0.968×`). Wall-clock K=8/K=1 comparison is observational in shared CI (`--enforce-throughput-gate` reserved for dedicated hardware).
+  - **Layer B — HTTP:** `K=1` `123–134 req/s`, `K=8` `92–94 req/s` (`1,200/1,200` HTTP `201`, exact `600/600` replica split, `0` violations).
+- **Chaos and crash recovery:** `5,000` checkouts at concurrency `80` with `api-1` `SIGKILL` after `1,500` requests (`4,999` application responses: `500×201`, `27×202`, `48×402`, `4,424×409`, `1` kill-window drop); `500/500` exact replays; live mid-saga `SIGKILL` recovered to `CONFIRMED` / `COMMITTED`; final inventory `1,200` sold / `0` reserved / `1,995` available; `6/6` invariants passed.
+- **Clean-unzip packaging:** `42` files packaged under `NithishRamannaGowda_P1/`, fresh-unzip rebuild passed (`10/10` targeted tests). Workflow artifact: [NithishRamannaGowda_P1-submission](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47389435043/artifacts/15870221463) (artifact ID `15870221463`; SHA-256 `72b06a82776ef94ba9e2f438bd10f20f6c1061c4b771bf50ff0a1639b3be211c`).
 
-The chaos harness deliberately terminates an API replica. Do not run it against a shared or production environment.
+### 2. Local Full-Stack Verification Summary
 
-## Latest verified results
+- **Backend integration tests (`docker compose exec -T -e BASE_URL=http://nginx api-1 pytest -v tests/`):** `30/30` passed locally on the running Docker Compose stack.
+- **Frontend build & typecheck (`frontend/`):** `npm run typecheck` (`0` errors) and `npm run build` (`dist/` bundle built) passed.
+- **Frontend dev server & proxy connectivity (`http://localhost:5173`):** Vite dev server and proxy endpoints (`/`, `/api/health`, `/api-replica-1/health`, `/payment-api/health`, `/api/inventory/SKU-001`, `/api/orders/{id}`, `/api/reservations/{id}`, `/api/orders/{id}/allocation-explanation`, `/payment-api/charges/{id}`) verified returning HTTP `200` against the live Docker stack. Automated browser UI clicks were not executed in headless/DevTools Chrome because remote debugging (`DevToolsActivePort`) was not enabled on the host browser.
 
-The latest release verification is GitHub Actions [Run #25](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47461292545), executed against release commit `0d1bf21f2e7523f25898f27ea19424de55461abf`.
+---
 
-| Verification area | Result |
-|---|---|
-| Integration tests | 30 / 30 passed |
-| Allocation benchmark | 250 orders; Branch-and-Bound proved optimal in 100% of measured cases |
-| Allocation shipment count | Average 4.552 shipments/order for greedy vs. 1.000 for Branch-and-Bound |
-| Allocation distance | Average 25.77 km for greedy vs. 44.62 km for Branch-and-Bound; distance is a tie-break after shipment count |
-| Branch-and-Bound latency | 2.333 ms average; 5.281 ms p95 |
-| Direct PostgreSQL hot-SKU benchmark | K=1: 353.07 txn/s; K=8: 411.42 txn/s (1.165× observed ratio) |
-| PostgreSQL HOT updates | 2,378 / 2,433 (97.7%) |
-| End-to-end HTTP hot-SKU benchmark | K=1: 170.03 req/s; K=8: 146.36 req/s (0.861× observed ratio) |
-| Replica routing | 1,200 successful requests per configuration; requests distributed across both replicas |
-| SIGKILL recovery | Surviving replica recovered the order to CONFIRMED and reservation to COMMITTED |
-| Checkout chaos test | 4,998 / 5,000 application responses recorded; two transient kill-window drops |
-| Idempotency replay | 500 / 500 exact replay matches; order count unchanged by replay |
-| Inventory invariants | 6 / 6 checks passed; zero conservation violations |
-| Submission packaging | Fresh archive extraction, rebuild, targeted tests, and invariant audit passed |
+## Known Limits
 
-**Interpretation matters:** the direct PostgreSQL K=8 result was faster in this run, but the end-to-end HTTP K=8 result was slower than K=1. The project reports both layers separately and does not claim that increasing the shard count always improves end-to-end throughput. Benchmark timings are environment-dependent.
+- **No collection listing APIs:** Inventory, nodes, reservations, and orders are queried by identifier rather than paginated list endpoints.
+- **Single-node PostgreSQL ceiling:** The Compose deployment has one PostgreSQL primary and no HA failover or read scaling.
+- **Distance approximation:** Allocation uses Haversine straight-line distance, not road routing, live traffic, or carrier cost.
+- **Test hooks:** Compose enables `ENABLE_TEST_HOOKS` for crash/latency test scenarios; production must set it to `false`.
+- **Payment mock:** Payment outcomes live in process memory and are lost if the mock restarts.
+- **Solver budget:** On unusually large or adversarial candidate graphs, the `20 ms` / `2,000`-node cap can return the best feasible incumbent without proving global optimality.
+- Authentication/RBAC, tenant isolation, production gateway webhooks, and a customer-facing storefront are not included.
 
-The verified workflow artifact is available from [Run #25 artifacts](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47461292545/artifacts/15906868292).
+## What I Would Do Next With Another Week
 
-## Design decisions and limitations
+1. Add paginated list/search endpoints (`GET /inventory`, `GET /orders`, `GET /reservations`) and optional backend CORS configuration for standalone frontend hosting.
+2. Add a transactional outbox and Kafka-compatible event stream for reliable downstream WMS, order, and analytics consumers.
+3. Introduce PostgreSQL read replicas for catalog and inventory-summary reads with explicit read-after-write consistency rules.
+4. Add OpenTelemetry distributed traces, Prometheus metrics, and dashboards for lock waits, pool saturation, reservation latency, saga age, and reconciliation lag.
+5. Implement dynamic hot-SKU detection and online shard-count migration with safe backfill and cutover.
+6. Add PostgreSQL streaming replication and Patroni-managed failover, then test recovery objectives under primary loss.
 
-- **One PostgreSQL primary:** the current deployment has a single database write authority; PostgreSQL HA failover, read replicas, and multi-region writes are not implemented.
-- **Payment simulator:** payment state is held in the mock service's process memory and is not durable across simulator restarts. A production integration needs a real provider, signed webhooks, and durable reconciliation.
-- **Test hooks:** the assessment Compose configuration enables test hooks. Set `ENABLE_TEST_HOOKS=false` in any non-test deployment.
-- **No customer UI:** the delivered interface is an HTTP API with Swagger documentation.
-- **No production authentication or tenant isolation:** authentication, authorization/RBAC, and tenant isolation are outside this assessment scope.
-- **Distance model:** allocation uses Haversine straight-line distance, not road routing, live traffic, or carrier pricing.
-- **Bounded optimizer:** the solver has a 20 ms / 2,000-node search budget. On unusually large or adversarial candidate graphs, it can return its best feasible solution without proving global optimality.
-- **Benchmark variability:** throughput depends on the runtime environment. Direct database and end-to-end HTTP measurements must be interpreted separately.
+## Submission Package
 
-For the detailed database consistency model, concurrency strategy, saga state transitions, failure handling, and optimization design, see [DESIGN.md](DESIGN.md).
-
-## Submission package
-
-GitHub Actions builds a clean `NithishRamannaGowda_P1.zip` archive with one top-level project directory. The package excludes Git metadata, workflow files, caches, virtual environments, bytecode, and nested zip files. The workflow extracts the archive into a fresh directory, rebuilds the Docker Compose stack, seeds it, runs targeted verification, and uploads the resulting submission artifact.
-
-The latest verified artifact is attached to [GitHub Actions Run #25](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47461292545).
+GitHub Actions creates a clean `NithishRamannaGowda_P1.zip` via `harness/package_submission.py` with one top-level project directory (`NithishRamannaGowda_P1/`), excluding `.git/`, `.github/`, caches, virtual environments, bytecode, and nested zip files. CI extracts it into a fresh directory, rebuilds the Compose stack, seeds it, reruns targeted concurrency/allocator tests and invariant checks, then uploads the verified archive as the `NithishRamannaGowda_P1-submission` workflow artifact.

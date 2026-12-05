@@ -5,17 +5,21 @@ import argparse
 from pathlib import Path
 import zipfile
 
-EXCLUDED_DIRS = {".git", ".github", "__pycache__", ".pytest_cache", ".venv", "venv"}
+EXCLUDED_DIRS = {
+    ".git", ".github", "__pycache__", ".pytest_cache", ".venv", "venv",
+    "node_modules", "dist",
+}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".zip"}
 ROOT_FILES = {
     "DESIGN.md", "README.md", "docker-compose.yml", "Dockerfile",
     "requirements.txt", ".gitignore",
 }
-ROOT_DIRS = {"nginx", "migrations", "app", "tests", "harness"}
+ROOT_DIRS = {"nginx", "migrations", "app", "tests", "harness", "frontend"}
 REQUIRED = {
     "DESIGN.md", "README.md", "docker-compose.yml", "Dockerfile",
     "requirements.txt", ".gitignore", "nginx/", "migrations/",
-    "app/", "tests/", "harness/",
+    "app/", "tests/", "harness/", "frontend/",
+    "frontend/package.json", "frontend/package-lock.json",
 }
 
 
@@ -30,6 +34,7 @@ def included(path: Path) -> bool:
 def package(root: Path, folder_name: str, output: Path) -> None:
     missing = [name for name in ROOT_FILES if not (root / name).is_file()]
     missing += [name for name in ROOT_DIRS if not (root / name).is_dir()]
+    missing += [name for name in REQUIRED if "/" in name and not (root / name).exists()]
     if missing:
         raise FileNotFoundError(f"Required project deliverables missing: {missing}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -62,7 +67,7 @@ def package(root: Path, folder_name: str, output: Path) -> None:
     print(f"Submission archive: {output}")
     print(f"Top-level folder: {folder_name}/")
     print(f"Files packaged: {len(files)}")
-    print("Archive audit: PASS (single root; no .git/.github/cache/venv/pyc/zip entries)")
+    print("Archive audit: PASS (single root; no .git/.github/cache/venv/node_modules/dist/pyc/zip entries)")
 
 
 def main() -> None:

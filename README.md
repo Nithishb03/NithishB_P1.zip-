@@ -25,7 +25,7 @@ The complete stack runs in Docker Compose: `postgres`, `payment-mock`, `api-1`, 
 
 ```mermaid
 flowchart TD
-    User["User / Administrator"] --> FE["React + TypeScript Frontend (Vite :5173)"]
+    User["User / Administrator"] --> FE["React + TypeScript Frontend (production :3000 / Vite dev :5173)"]
 
     FE -->|"/api/* -> :8000"| Nginx["Nginx Reverse Proxy / Load Balancer (:8000)"]
     FE -->|"/api-replica-1/* -> :8002"| API1
@@ -71,7 +71,7 @@ See [DESIGN.md](DESIGN.md) for the full design rationale and four hard cores:
 
 1. **Sharded stock counters (`app/services/inventory.py`):** `inventory_shards` stores `K=8` shards per warehouse and `K=1` per store with `fillfactor=70` and no mutable index on `available`, permitting PostgreSQL HOT updates. Reservations attempt a randomized O(1) primary-key update first, fall back to a single `FOR UPDATE SKIP LOCKED` CTE, and consolidate fragmented shards in ascending `(sku_id, node_id, shard_id)` order. Safety stock is excluded from `initial_sellable = GREATEST(0, initial_qty - safety_stock)` and enforced by `CHECK` constraints.
 2. **Checkout saga & payment uncertainty (`app/services/saga.py`):** Tx 1 transitions the reservation to `CHECKOUT_LOCKED` and inserts the order as `PAYMENT_PENDING` before calling `payment-mock`. No DB transaction or row lock is held during HTTP I/O. Success advances to `PAYMENT_SUCCEEDED` → `ALLOCATING` → `CONFIRMED`; `402` runs `compensate_order_decline` and releases shards (`RELEASED`); timeouts/5xx transition to `PAYMENT_UNKNOWN` (`HTTP 202`) while keeping stock held.
-3. **Cross-replica idempotency (`app/services/idempotency.py`):** `POST /reservations` and `POST /checkout` require `Idempotency-Key`. Canonical SHA-256 request hashes detect mismatched reuse (`409 IDEMPOTENCY_KEY_REUSE_MISMATCH`), completed responses replay identically across replicas, and expired `IN_PROGRESS` leases (`10s`) are safely taken over or recovered from committed domain rows.
+3. **Cross-replica idempotency (`app/services/idempotency.py`):** `POST /reservations` and `POST /checkout` require `Idempotency-Key`. Canonical SHA-256 request hashes detect mismatched reuse (`409 IDEMPOTENCY_KEY_REUSE_MISMATCH`), completed responses replay identically across replicas, and expired `IN_PROGRESS` leases (`30s`) are safely taken over or recovered from committed domain rows.
 4. **Bounded Branch-and-Bound allocator (`app/services/allocator.py`):** Filters infeasible candidates, prunes dominated nodes, checks single-shipment solutions, computes a capacitated greedy upper bound, and runs bounded Branch-and-Bound (`20 ms` / `2,000` nodes) minimizing shipment count first and Haversine distance second.
 5. **Workers & crash recovery (`app/services/workers.py`):** Both `api-1` and `api-2` run `expiry_sweeper` (`1s` interval), `reconcile_unknown_payments` (`1s` interval, exponential backoff querying `GET /charges/{order_id}`), and `saga_recovery_loop` (`2s` interval claiming expired `PAYMENT_PENDING` / `PAYMENT_SUCCEEDED` / `ALLOCATING` leases).
 

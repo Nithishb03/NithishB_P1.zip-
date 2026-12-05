@@ -77,6 +77,27 @@ services:
       retries: 20
       start_period: 10s
 
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3000:80"
+    depends_on:
+      nginx:
+        condition: service_started
+      api-1:
+        condition: service_healthy
+      payment-mock:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
   nginx:
     image: nginx:alpine
     ports:

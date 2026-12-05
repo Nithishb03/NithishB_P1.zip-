@@ -363,20 +363,20 @@ python -m harness.load_and_chaos --base-url http://localhost:8000 \
 
 ## Measured Results & Verification Status
 
-### 1. Previously Verified Backend Release (CI Runs #23 and #24)
+### 1. CI Run #34 — Full Submission Verification
 
-This is a resource-intensive chaos test. Run it only against a disposable local assessment environment:
+The latest recorded CI verification is [Run #34](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47489907903) (5 December 2026). These measurements come from the shared GitHub Actions runner; throughput values are observational and should not be treated as dedicated-hardware performance guarantees.
 
-- **Integration suite:** `30/30` tests passed across the two FastAPI replicas behind Nginx.
-- **Allocation benchmark (250 orders):**
+- **Integration suite:** `31/31` tests passed across the two FastAPI replicas behind Nginx.
+- **Allocation benchmark (250 orders, seed 42):**
   - Naive greedy: `100.00%` split-shipment, `4.552` average shipments/order, `25.77 km` average total distance.
-  - Branch-and-Bound: `0.00%` split-shipment, `1.000` average shipments/order, `44.62 km` average total distance; `1.587 ms` average / `2.899 ms` p95 solver latency; `100%` proven optimal.
-- **Hot-SKU sharding benchmark (3 paired rounds × 400 txns/reqs per config):**
-  - `inventory_shards` uses `fillfactor=70` with no mutable partial index on `available`, achieving **97.4%–97.7%** aggregate HOT updates (Run #23: `2,378/2,435`; Run #24: `2,351/2,413`), above the `>50%` gate, with zero conservation violations.
-  - **Run #23:** Layer A `K=1` `231.27 txn/s`, `K=8` `314.66 txn/s` (`1.361×`); **Run #24:** Layer A `K=1` `237.94 txn/s`, `K=8` `230.38 txn/s` (`0.968×`). Wall-clock K=8/K=1 comparison is observational in shared CI (`--enforce-throughput-gate` reserved for dedicated hardware).
-  - **Layer B — HTTP:** `K=1` `123–134 req/s`, `K=8` `92–94 req/s` (`1,200/1,200` HTTP `201`, exact `600/600` replica split, `0` violations).
-- **Chaos and crash recovery:** `5,000` checkouts at concurrency `80` with `api-1` `SIGKILL` after `1,500` requests (`4,999` application responses: `500×201`, `27×202`, `48×402`, `4,424×409`, `1` kill-window drop); `500/500` exact replays; live mid-saga `SIGKILL` recovered to `CONFIRMED` / `COMMITTED`; final inventory `1,200` sold / `0` reserved / `1,995` available; `6/6` invariants passed.
-- **Clean-unzip packaging:** `42` files packaged under `NithishRamannaGowda_P1/`, fresh-unzip rebuild passed (`10/10` targeted tests). Workflow artifact: [NithishRamannaGowda_P1-submission](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47389435043/artifacts/15870221463) (artifact ID `15870221463`; SHA-256 `72b06a82776ef94ba9e2f438bd10f20f6c1061c4b771bf50ff0a1639b3be211c`).
+  - Branch-and-Bound: `0.00%` split-shipment, `1.000` average shipments/order, `44.62 km` average total distance; `1.696 ms` average / `3.377 ms` p95 solver latency; `100.00%` proven optimal. The hard pass gate passed.
+- **Hot-SKU benchmark (3 paired rounds × 400 transactions per configuration):**
+  - Database layer aggregate: K=1 `219.91 txn/s`; K=8 `288.50 txn/s`.
+  - HTTP layer aggregate: K=1 `127.17 req/s`; K=8 `93.50 req/s`; all `1,200/1,200` requests returned HTTP `201` for each configuration across the three rounds.
+  - Aggregate HOT updates: `2,362/2,426 = 97.4%`, above the `>50%` correctness gate. All reported hot-SKU invariant audits had zero violations. Shared-runner timing is telemetry, not a throughput gate.
+- **5,000-checkout chaos and recovery:** `4,999/5,000` application responses were recorded during the live `api-1` SIGKILL test (`494×201`, `28×202`, `45×402`, `4,432×409`); one request dropped during the kill window and there were zero unexpected non-application errors. The surviving replica remained alive. Exact idempotency replays passed `500/500` with the order count unchanged (`567/567`). Recovery settled with `0` reserved/in-flight operations, final stock of `1,200` sold / `0` reserved / `1,995` available, and `6/6` invariants passed.
+- **Clean-unzip packaging:** the fresh-unzip targeted suite passed `10/10` tests and the verified archive was uploaded as [NithishRamannaGowda_P1-submission](https://github.com/NithishB03/NithishB_P1.zip-/actions/runs/47489907903/artifacts/15920361610) (artifact ID `15920361610`; SHA-256 `0a1a5edfaff4b52107891a191c8b08674bb423df53425c93f66e15cc588fe7d7`; size `145,232` bytes).
 
 ### 2. Local Full-Stack Verification Summary
 

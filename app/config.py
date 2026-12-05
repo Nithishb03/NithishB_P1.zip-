@@ -12,7 +12,9 @@ class Settings(BaseSettings):
     payment_timeout_seconds: float = 1.5
     saga_lease_seconds: int = 10
     recovery_interval_seconds: float = 2.0
-    idempotency_lease_seconds: int = 10
+    # Keep a live request's lease beyond the bounded duplicate wait window.
+    # This prevents healthy requests from being mistaken for crashed owners.
+    idempotency_lease_seconds: int = 30
     idempotency_wait_timeout_seconds: float = 14.0
     reconcile_interval_seconds: float = 1.0
     db_pool_min: int = 5

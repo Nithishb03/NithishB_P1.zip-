@@ -1,81 +1,68 @@
-# Omnichannel Inventory Reservation and Allocation
+# Omnichannel Inventory Reservation and Allocation — Design
 
 ## Architecture
 
-PostgreSQL 17 is the durable source of truth. The browser loads the production React + TypeScript single-page application from the frontend container (Nginx on host port 3000). That frontend Nginx serves static assets and reverse-proxies API paths: `/api/` to the backend Nginx load balancer, `/api-replica-1/` to api-1 for a direct health probe, and `/payment-api/` to payment-mock. Backend Nginx (host port 8000) routes requests to two stateless FastAPI replicas; both share PostgreSQL and run the same three database-backed workers. Payment-mock (host port 8001) is an external HTTP dependency, not part of a database transaction.
+PostgreSQL 17 is the durable source of truth. The production React + TypeScript SPA is served by frontend Nginx on :3000. It proxies `/api/` to backend Nginx on :8000, `/api-replica-1/` to api-1 on :8002 for direct health checks, and `/payment-api/` to payment-mock on :8001. Backend Nginx load-balances two stateless FastAPI replicas (api-1 and api-2); both share PostgreSQL and run the expiry, payment-reconciliation, and saga-recovery workers. Payment-mock is an external HTTP dependency, never part of a database transaction. Vite :5173 is for local frontend development only.
 
 ```text
-Browser
-   |
-Frontend Nginx :3000 (serves built React SPA)
-   |                 |                         |
- /api/             /api-replica-1/           /payment-api/
-   |                 |                         |
-Backend Nginx :8000 api-1 :8000             payment-mock :8001
-   |                 |                         ^
-   +-------> api-1 / api-2                    |
-                |                             |
-       +--------+-----------------------------+
-       |        |              |
-  Expiry Sweeper |       Payment Reconciler
-       Saga Crash Recovery (worker loops on both replicas)
-                |
-           PostgreSQL 17
-           (durable state)
+Browser -> Frontend Nginx :3000 -> Backend Nginx :8000 -> api-1 / api-2
+                 |                     |                    |
+                 +-> payment-mock :8001 +----------------> PostgreSQL 17
+                       (HTTP dependency)      shared durable state
 ```
 
-Each replica runs the **Expiry Sweeper**, **Payment Reconciler**, and **Saga Crash Recovery** loops. Workers claim rows with `FOR UPDATE SKIP LOCKED`; API state is not sticky to a replica. Backend Nginx provides round-robin routing and passive failover. Compose publishes the frontend on 3000, backend Nginx on 8000, payment-mock on 8001, api-1 on 8002, and PostgreSQL on 5432 for the assessment harness. For optional local frontend development, Vite serves on 5173 and uses equivalent proxy paths.
-
+Workers coordinate through database claims using `FOR UPDATE SKIP LOCKED`; no replica-local memory is authoritative. Compose also exposes PostgreSQL :5432 and api-1 :8002 for the assessment harness.
 
 ## Four hard cores
 
-### 1. Sharded stock counters: no oversell without a global lock
+### 1. Sharded stock counters: no oversell and protected safety stock
 
-`inventory_shards` stores independent counters keyed by `(sku_id,node_id,shard_id)`. Warehouse nodes are provisioned with K=8 shards; store nodes use K=1. The table uses fillfactor=70 to leave page space for same-page tuple versions. Its mutable available counter is deliberately absent from all index keys and predicates: the primary key (sku_id,node_id,shard_id) already supports the SKU/node prefix lookup, while dropping the partial available>0 index permits HOT updates when page space is available. The migration drops the legacy index idempotently and reapplies the table reloption. For fully pinned requests, planning queries only the requested `(sku_id,node_id)` pairs and returns available shard IDs. The hot path chooses one ID in Python and performs a single atomic primary-key `UPDATE ... WHERE ... available >= qty RETURNING shard_id` (O(1) index lookup; no random sort or preliminary lock query). If the snapshot is stale or the target cannot satisfy the request, a single `SKIP LOCKED` CTE walks the shard primary-key order and atomically updates one eligible row. Only if that returns no row (fragmentation or all candidates momentarily busy) does the tail lock non-empty shards in strict ascending `shard_id` order and consolidate. SKU/node lines are processed in canonical ascending `(sku_id,node_id)` order. Counter deductions precede insertion of the reservation parent, item rows, and idempotency completion, all within one transaction.
+`inventory_shards` stores counters by `(sku_id,node_id,shard_id)`: warehouses use K=8 shards and stores K=1. Sellable stock is provisioned as `GREATEST(0, initial_qty - safety_stock)`, so protected safety stock is never available to online reservations. Database CHECK constraints enforce non-negative available/reserved/sold values and `available + reserved + sold = initial_sellable`.
 
-Each shard has a database CHECK enforcing non-negative `available`, `reserved`, and `sold`, plus `available + reserved + sold = initial_sellable`. Safety stock is excluded when sellable shard balances are provisioned as `GREATEST(0, initial_qty - safety_stock)`; it cannot be reserved online. The cross-row provisioning sum is verified by the seeder and invariant harness.
+The table uses `fillfactor=70`; the mutable available counter is excluded from index keys and predicates so updates can use PostgreSQL HOT updates when page space permits. The reservation hot path attempts one conditional primary-key UPDATE. If its selected shard is stale or insufficient, a `SKIP LOCKED` CTE selects another eligible shard; only the fragmentation fallback consolidates shards in ascending shard-ID order. SKU/node lines are processed in canonical order. Counter changes, reservation rows, and idempotency completion commit in one transaction.
 
-### 2. Payment uncertainty: hold stock until the provider is definitive
+### 2. Checkout saga and payment uncertainty
 
-Checkout commits `PAYMENT_PENDING` and moves the reservation to `CHECKOUT_LOCKED` before making the payment HTTP call; no database transaction or row lock is held over the network. A definitive success advances the saga and sells the reserved units. A decline returns HTTP 402 and compensates by releasing the hold. A timeout or ambiguous response becomes `PAYMENT_UNKNOWN`, returns HTTP 202, and keeps stock locked. The Payment Reconciler claims due rows with `FOR UPDATE SKIP LOCKED` and queries `GET /charges/{order_id}` using the stable order ID as the charge key; bounded backoff avoids guessing whether the customer was charged.
+Checkout commits `PAYMENT_PENDING` and `CHECKOUT_LOCKED` before calling the payment provider; it holds no database transaction or row lock over network I/O. A definitive success advances the order and sells the reserved units. A decline returns HTTP 402 and compensates by releasing the hold. A timeout or ambiguous result becomes `PAYMENT_UNKNOWN` (HTTP 202) and keeps stock locked until reconciliation.
 
-### 3. Bounded Branch-and-Bound allocation
+The Payment Reconciler claims due rows with `FOR UPDATE SKIP LOCKED`, queries `GET /charges/{order_id}` using the stable order ID, and applies bounded backoff. This avoids treating an unknown payment result as a decline.
 
-The allocator filters infeasible candidates, prunes dominated nodes, checks an exact one-shipment solution first, and builds a capacitated set-cover greedy upper bound. A bounded Branch-and-Bound search then minimizes shipment count and breaks ties by total Haversine distance. The default budget is 20 ms or 2,000 expanded nodes. The best feasible incumbent is retained if the budget expires. The explanation is persisted as `allocation_explanation` JSONB and exposed through `GET /orders/{id}/allocation-explanation`, including candidate exclusions, greedy comparison, chosen nodes, and solver statistics. Haversine is straight-line distance, not road routing.
+### 3. Cross-replica idempotency and allocation
 
-### 4. Mid-saga kill -9 recovery
+Reservation and checkout requests require an `Idempotency-Key`. A canonical request hash detects mismatched key reuse; completed responses replay exactly across replicas, while in-flight duplicates receive HTTP 409. The idempotency lease is 30 seconds, longer than the 14-second duplicate-wait window, preventing a healthy long-running request from being taken over prematurely.
 
-Order state and lease timestamps are persisted in PostgreSQL. After a process dies, the surviving replica claims expired `PAYMENT_PENDING`, `PAYMENT_SUCCEEDED`, or `ALLOCATING` work with `FOR UPDATE SKIP LOCKED` after the 10-second lease. It reconciles payment uncertainty or resumes the idempotent `finalize_order_allocation` / `compensate_order_decline` transition. Stock movement, order state, allocations, and idempotency completion share transaction boundaries, preventing duplicate selling or leaked holds.
+The allocator removes infeasible and dominated candidates, checks a one-shipment solution, and builds a capacitated greedy upper bound before bounded Branch-and-Bound. It minimizes shipment count first, then total Haversine distance, within 20 ms or 2,000 expanded nodes. If the budget expires, it retains the best feasible incumbent. The persisted `allocation_explanation` JSONB is exposed by `GET /orders/{id}/allocation-explanation`. Haversine is straight-line distance, not road routing.
+
+### 4. Reservation expiry and mid-saga crash recovery
+
+Reservations default to a five-minute TTL. The expiry worker claims due ACTIVE reservations and releases their shard holds transactionally. Order saga leases are separate from idempotency leases: `saga_lease_seconds` is 10 seconds, and the recovery worker polls every 2 seconds. After a replica dies, the surviving replica claims expired `PAYMENT_PENDING`, `PAYMENT_SUCCEEDED`, or `ALLOCATING` work with `FOR UPDATE SKIP LOCKED`, bumps the lease in a short committed transaction, then marks payment unknown or resumes idempotent finalization. This separates recovery ownership from the longer idempotency-request lease.
 
 ## Data and consistency
 
-| Table | Responsibility |
+| Data | Responsibility |
 |---|---|
-| `nodes`, `inventory_nodes` | Fulfilment locations, physical opening quantity, protected safety stock |
-| `inventory_shards` | Per-shard sellable counters and conservation |
+| `nodes`, `inventory_nodes`, `inventory_shards` | Fulfilment locations, physical/safety stock, conserved shard counters |
 | `reservations`, `reservation_items` | Expiring holds and exact shard ownership |
 | `orders`, `order_allocations` | Payment/saga state and confirmed fulfilment split |
 | `idempotency_keys` | Request hash, lease, and exact HTTP response replay |
 
-The application uses PostgreSQL READ COMMITTED, explicit row locks, unique constraints, foreign keys, CHECK constraints, parameterized SQL, and canonical lock ordering. A reservation's stock mutation and idempotency completion commit together. Payment remains a saga boundary handled through durable state and reconciliation rather than a distributed transaction.
+The application uses PostgreSQL READ COMMITTED, explicit row locks, unique constraints, foreign keys, CHECK constraints, parameterized SQL, and canonical lock ordering. Inventory changes and related state transitions share transaction boundaries. Payment is a saga boundary, not a distributed transaction.
 
 ## Failure modes
 
 | Failure | Handling |
 |---|---|
-| Concurrent last-unit reservations | Shard row lock + conditional counter update + database conservation CHECK |
-| All eligible shards momentarily busy | Wait on one randomized eligible shard; do not lock all shards |
-| Quantity fragmented across shards | Ascending shard-ID consolidation tail |
-| Payment decline | Idempotent compensation releases reserved units |
-| Payment timeout / unknown | HTTP 202; keep `CHECKOUT_LOCKED`; query provider by order ID |
-| Duplicate or mismatched idempotency key | Exact replay or HTTP 409 conflict/in-progress response |
-| Replica killed mid-saga | Lease expiry and SKIP LOCKED takeover by surviving replica |
-| Expired reservation | Expiry worker claims and releases it transactionally |
+| Concurrent last-unit reservation | Conditional shard update, row lock, conservation CHECK |
+| Hot shard contention / fragmented quantity | `SKIP LOCKED` alternative; ordered consolidation fallback |
+| Payment decline | Idempotent compensation releases held stock |
+| Payment timeout / unknown | HTTP 202; retain hold and reconcile by order ID |
+| Duplicate or mismatched idempotency key | Exact replay or HTTP 409 |
+| Replica killed mid-saga | Expired lease and `SKIP LOCKED` takeover |
+| Reservation TTL expires | Sweeper releases hold transactionally |
 
 ## Scope cuts and residual risks
 
-- **Single-node PostgreSQL:** one database is the write authority; no HA failover or multi-region write path is implemented.
-- **Payment mock:** provider state is in memory and is not durable across payment-mock restarts; production needs a real gateway plus signed webhooks and durable reconciliation.
-- **Routing:** Haversine distance is not road distance, traffic, or carrier cost.
-- **Solver bound:** a 20 ms / 2,000-node cap may return a feasible, not proven-optimal, solution on extreme graphs.
-- **Security and product surface:** authentication/RBAC, tenant isolation, customer UI, and production secrets management are outside this assessment. `ENABLE_TEST_HOOKS` must remain disabled in production.
+- **Database availability:** one PostgreSQL primary; no HA failover or multi-region writes.
+- **Payment provider:** mock state is in memory and is lost on mock restart; production needs a durable gateway integration, signed webhooks, and reconciliation.
+- **Allocation:** Haversine ignores roads, traffic, and carrier cost; the bounded solver may return a feasible incumbent without proving optimality on extreme graphs.
+- **Production hardening:** authentication/RBAC, tenant isolation, customer storefront, and production secrets management are outside this assessment. `ENABLE_TEST_HOOKS` must be disabled in production.

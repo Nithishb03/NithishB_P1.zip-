@@ -50,7 +50,7 @@ async def _take_from_node(cur: Any, sku: str, node: str, qty: int,
     await cur.execute("""
         SELECT shard_id, available FROM inventory_shards
         WHERE sku_id=%s AND node_id=%s AND available>0
-        ORDER BY shard_id ASC FOR UPDATE
+        ORDER BY shard_id ASC FOR UPDATE SKIP LOCKED
     """, (sku, node))
     rows = await cur.fetchall()
     remaining, result = qty, []
